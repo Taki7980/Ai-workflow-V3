@@ -4,8 +4,7 @@ import (
 	"fmt"
 	"math"
 	"path"
-	"sort"
-	"strings"
+	"slices"
 
 	"github.com/Taki7980/ai-workflow-v3/internal/retrieval"
 	"github.com/Taki7980/ai-workflow-v3/internal/workspace"
@@ -69,38 +68,131 @@ const historyWeight = 0.5
 // outrank the definition a query names.
 // Indexes are treated as read-only: the built BM25 indexes are cached across
 // calls while each repository's symbol slice is the same one (searchIndexes).
+type scoredSearchHit struct {
+	doc        int32
+	symScore   float64
+	totalScore float64
+	hit        Hit
+}
+
+func betterScoredHit(a, b scoredSearchHit) bool {
+	if a.totalScore != b.totalScore {
+		return a.totalScore > b.totalScore
+	}
+	if a.symScore != b.symScore {
+		return a.symScore > b.symScore
+	}
+	return a.doc < b.doc
+}
+
+func siftDownMinHit(h []scoredSearchHit, i, n int) {
+	for {
+		left := 2*i + 1
+		if left >= n {
+			return
+		}
+		worst := left
+		if right := left + 1; right < n && betterScoredHit(h[left], h[right]) {
+			worst = right
+		}
+		if !betterScoredHit(h[i], h[worst]) {
+			return
+		}
+		h[i], h[worst] = h[worst], h[i]
+		i = worst
+	}
+}
+
 func Search(query string, indexes map[string]Index, limit int) []Hit {
 	si := searchIndexes(indexes)
-	ranked := si.symbols.Rank(query)
-	fileScore := map[string]float64{}
-	for _, r := range si.files.Rank(query) {
-		fileScore[r.Value] = r.Score
+	rawSyms := si.symbols.RankRawDocs(query)
+	if len(rawSyms) == 0 {
+		return []Hit{}
 	}
-	hmax := map[string]float64{}
+	rawFiles := si.files.RankRawDocs(query)
+	var fileScore map[int32]float64
+	if len(rawFiles) > 0 {
+		fileScore = make(map[int32]float64, len(rawFiles))
+		for _, r := range rawFiles {
+			fileScore[r.Value] = r.Score
+		}
+	}
+	var histScale map[string]float64
 	for repo, idx := range indexes {
+		if len(idx.History) == 0 {
+			continue
+		}
+		m := 0.0
 		for _, v := range idx.History {
-			hmax[repo] = max(hmax[repo], v)
+			m = max(m, v)
+		}
+		if m > 0 {
+			if histScale == nil {
+				histScale = make(map[string]float64, len(indexes))
+			}
+			histScale[repo] = historyWeight / math.Log1p(m)
 		}
 	}
-	for i := range ranked {
-		v := ranked[i].Value
-		ranked[i].Score += fileScore[v.Repository+"\x00"+v.Path]
-		if m := hmax[v.Repository]; m > 0 {
-			ranked[i].Score *= 1 + historyWeight*math.Log1p(indexes[v.Repository].History[v.Path])/math.Log1p(m)
+	scored := make([]scoredSearchHit, len(rawSyms))
+	for i, r := range rawSyms {
+		total := r.Score
+		if fileScore != nil {
+			total += fileScore[si.symFileID[r.Doc]]
 		}
+		if histScale != nil {
+			if scale := histScale[r.Value.Repository]; scale > 0 {
+				if hv := indexes[r.Value.Repository].History[r.Value.Path]; hv > 0 {
+					total *= 1 + scale*math.Log1p(hv)
+				}
+			}
+		}
+		scored[i] = scoredSearchHit{doc: r.Doc, symScore: r.Score, totalScore: total, hit: r.Value}
 	}
-	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].Score > ranked[j].Score })
 	if limit <= 0 {
 		limit = 6
 	}
-	if len(ranked) > limit {
-		ranked = ranked[:limit]
+	if len(scored) > limit*4 {
+		// Maintain a min-heap of the top `limit` items so we only sort `limit` items.
+		for i := limit/2 - 1; i >= 0; i-- {
+			siftDownMinHit(scored, i, limit)
+		}
+		for i := limit; i < len(scored); i++ {
+			if betterScoredHit(scored[i], scored[0]) {
+				scored[0] = scored[i]
+				siftDownMinHit(scored, 0, limit)
+			}
+		}
+		scored = scored[:limit]
 	}
-	out := make([]Hit, 0, len(ranked))
-	for _, r := range ranked {
-		h := r.Value
-		h.Score = r.Score
-		out = append(out, h)
+	slices.SortFunc(scored, func(a, b scoredSearchHit) int {
+		if a.totalScore > b.totalScore {
+			return -1
+		}
+		if a.totalScore < b.totalScore {
+			return 1
+		}
+		if a.symScore > b.symScore {
+			return -1
+		}
+		if a.symScore < b.symScore {
+			return 1
+		}
+		if a.doc < b.doc {
+			return -1
+		}
+		if a.doc > b.doc {
+			return 1
+		}
+		return 0
+	})
+	if len(scored) > limit {
+		scored = scored[:limit]
+	}
+	out := make([]Hit, len(scored))
+	for i, s := range scored {
+		h := s.hit
+		h.Score = s.totalScore
+		out[i] = h
 	}
 	return out
 }
@@ -109,27 +201,77 @@ func Search(query string, indexes map[string]Index, limit int) []Hit {
 // whose documents are a file's name and every symbol name in it, over repos
 // in order; sorted repositories make tie order deterministic across runs.
 func buildSearchIndex(repos []string, indexes map[string]Index) *searchIndex {
-	texts := []string{}
-	values := []Hit{}
-	fileDocs := map[string][]string{} // repository + NUL + path -> file name, then symbol names
-	fileKeys := []string{}
+	totalSyms := 0
+	totalFiles := 0
 	for _, repo := range repos {
-		for _, s := range indexes[repo].Symbols {
-			texts = append(texts, s.Name+" "+s.Kind+" "+s.Path)
-			values = append(values, Hit{Repository: repo, Path: s.Path, Line: s.Line, Kind: s.Kind, Symbol: s.Name})
-			k := repo + "\x00" + s.Path
-			if fileDocs[k] == nil {
-				fileKeys = append(fileKeys, k)
-				fileDocs[k] = []string{path.Base(s.Path)}
-			}
-			fileDocs[k] = append(fileDocs[k], s.Name)
+		idx := indexes[repo]
+		totalSyms += len(idx.Symbols)
+		totalFiles += len(idx.Files)
+	}
+	symBuilder := retrieval.NewBM25Builder[Hit](totalSyms)
+	symFileID := make([]int32, 0, totalSyms)
+	fileBuilder := retrieval.NewBM25Builder[int32](totalFiles)
+	kindTermCache := make(map[string][]int32, 8)
+	var preBuf []int32
+
+	type fileSyms struct {
+		path  string
+		names []string
+	}
+	fileBase := 0
+	for _, repo := range repos {
+		syms := indexes[repo].Symbols
+		if len(syms) == 0 {
+			continue
 		}
+		fileIdxByPath := make(map[string]int32, max(len(indexes[repo].Files), len(syms)/4))
+		fileList := make([]fileSyms, 0, max(len(indexes[repo].Files), 16))
+		prevPath := ""
+		var prevLocalFileIdx int32 = -1
+		var prevPathTerms []int32
+		var pathTermBuf []int32
+
+		for i := range syms {
+			s := syms[i]
+			var localFileIdx int32
+			if s.Path == prevPath && prevLocalFileIdx >= 0 {
+				localFileIdx = prevLocalFileIdx
+			} else {
+				var ok bool
+				localFileIdx, ok = fileIdxByPath[s.Path]
+				if !ok {
+					localFileIdx = int32(len(fileList))
+					fileIdxByPath[s.Path] = localFileIdx
+					fileList = append(fileList, fileSyms{path: s.Path, names: make([]string, 0, 8)})
+				}
+				prevPath = s.Path
+				prevLocalFileIdx = localFileIdx
+				prevPathTerms = symBuilder.InternTokens(s.Path, pathTermBuf[:0])
+				pathTermBuf = prevPathTerms
+			}
+			fileList[localFileIdx].names = append(fileList[localFileIdx].names, s.Name)
+
+			kindTerms, ok := kindTermCache[s.Kind]
+			if !ok {
+				kindTerms = symBuilder.InternTokens(s.Kind, nil)
+				kindTermCache[s.Kind] = kindTerms
+			}
+			preBuf = append(preBuf[:0], kindTerms...)
+			preBuf = append(preBuf, prevPathTerms...)
+
+			symFileID = append(symFileID, int32(fileBase)+localFileIdx)
+			symBuilder.AddWithPrecomputed(
+				Hit{Repository: repo, Path: s.Path, Line: s.Line, Kind: s.Kind, Symbol: s.Name},
+				preBuf,
+				s.Name,
+			)
+		}
+		for localIdx, f := range fileList {
+			fileBuilder.AddParts(int32(fileBase+localIdx), path.Base(f.path), f.names)
+		}
+		fileBase += len(fileList)
 	}
-	fileTexts := make([]string, len(fileKeys))
-	for i, k := range fileKeys {
-		fileTexts[i] = strings.Join(fileDocs[k], " ")
-	}
-	files := retrieval.NewBM25(fileTexts, fileKeys)
+	files := fileBuilder.Build()
 	files.B = fileBM25B
-	return &searchIndex{symbols: retrieval.NewBM25(texts, values), files: files}
+	return &searchIndex{symbols: symBuilder.Build(), files: files, symFileID: symFileID}
 }

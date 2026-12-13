@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/Taki7980/ai-workflow-v3/internal/workspace"
 )
@@ -40,6 +41,7 @@ type Index struct {
 	Files             map[string]FileState `json:"files"`
 	Symbols           []Symbol             `json:"symbols"`
 	History           map[string]float64   `json:"history,omitempty"`
+	HistoryHead       string               `json:"history_head,omitempty"`
 }
 
 type WorkspaceBuildResult struct {
@@ -47,13 +49,15 @@ type WorkspaceBuildResult struct {
 	Stats BuildStats `json:"stats"`
 }
 
+var repoKeyRE = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+
 // repoKey derives a filesystem-safe key for a repository's relative path,
 // used to namespace its on-disk index directory.
 func repoKey(rel string) string {
 	if rel == "." || rel == "" {
 		return "root"
 	}
-	s := regexp.MustCompile(`[^A-Za-z0-9._-]+`).ReplaceAllString(filepath.ToSlash(rel), "-")
+	s := repoKeyRE.ReplaceAllString(filepath.ToSlash(rel), "-")
 	return strings.Trim(s, ".-_")
 }
 
@@ -72,16 +76,53 @@ func Build(ctx context.Context, controlRoot string, repo workspace.Repository) (
 // BuildWorkspaceWithMode builds every included repository using mode and
 // returns both the resulting index and deterministic build statistics.
 func BuildWorkspaceWithMode(ctx context.Context, root string, reg workspace.Registry, mode BuildMode) (map[string]WorkspaceBuildResult, error) {
-	out := map[string]WorkspaceBuildResult{}
+	included := make([]workspace.Repository, 0, len(reg.Repositories))
 	for _, repo := range reg.Repositories {
-		if !repo.Included {
-			continue
+		if repo.Included {
+			included = append(included, repo)
 		}
+	}
+	out := make(map[string]WorkspaceBuildResult, len(included))
+	if len(included) == 0 {
+		return out, nil
+	}
+	if len(included) == 1 {
+		repo := included[0]
 		idx, stats, err := BuildWithMode(ctx, root, repo, mode)
 		if err != nil {
 			return nil, fmt.Errorf("index %s: %w", repo.RelativePath, err)
 		}
 		out[repo.RelativePath] = WorkspaceBuildResult{Index: idx, Stats: stats}
+		return out, nil
+	}
+	results := make([]WorkspaceBuildResult, len(included))
+	errs := make([]error, len(included))
+	jobs := make(chan int, len(included))
+	for i := range included {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range min(len(included), 4) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				idx, stats, err := BuildWithMode(ctx, root, included[i], mode)
+				if err != nil {
+					errs[i] = fmt.Errorf("index %s: %w", included[i].RelativePath, err)
+					continue
+				}
+				results[i] = WorkspaceBuildResult{Index: idx, Stats: stats}
+			}
+		}()
+	}
+	wg.Wait()
+	for i, repo := range included {
+		if errs[i] != nil {
+			return nil, errs[i]
+		}
+		out[repo.RelativePath] = results[i]
 	}
 	return out, nil
 }

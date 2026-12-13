@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 )
@@ -116,6 +115,26 @@ type RouteOptions struct {
 	GraphPath     string
 }
 
+func isRepoIdentByte(b byte) bool {
+	return ('a' <= b && b <= 'z') || ('0' <= b && b <= '9') || b == '_' || b == '.' || b == '-'
+}
+
+func containsRepoToken(lq, tok string) bool {
+	for off := 0; off <= len(lq)-len(tok); {
+		i := strings.Index(lq[off:], tok)
+		if i < 0 {
+			return false
+		}
+		start := off + i
+		end := start + len(tok)
+		if (start == 0 || !isRepoIdentByte(lq[start-1])) && (end == len(lq) || !isRepoIdentByte(lq[end])) {
+			return true
+		}
+		off = start + 1
+	}
+	return false
+}
+
 func mentions(query, name, rel string) bool {
 	lq := strings.ToLower(query)
 	for _, c := range []string{strings.ToLower(strings.TrimSpace(name)), strings.Trim(strings.ToLower(rel), "./")} {
@@ -128,7 +147,7 @@ func mentions(query, name, rel string) bool {
 			}
 			continue
 		}
-		if regexp.MustCompile(`(^|[^a-z0-9_.-])` + regexp.QuoteMeta(c) + `($|[^a-z0-9_.-])`).MatchString(lq) {
+		if containsRepoToken(lq, c) {
 			return true
 		}
 	}

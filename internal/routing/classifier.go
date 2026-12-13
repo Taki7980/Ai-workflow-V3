@@ -14,6 +14,29 @@ var (
 	fileHint      = regexp.MustCompile(`(?i)[\w./\\-]+\.(py|go|rs|js|ts|tsx|java|cs|cpp|h|rb|php|md|json|ya?ml)`)
 )
 
+func isWordByte(b byte) bool {
+	return ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z') || ('0' <= b && b <= '9') || b == '_'
+}
+
+func containsWord(lower, cleaned string) bool {
+	if isWordByte(cleaned[0]) && isWordByte(cleaned[len(cleaned)-1]) {
+		for off := 0; off <= len(lower)-len(cleaned); {
+			i := strings.Index(lower[off:], cleaned)
+			if i < 0 {
+				return false
+			}
+			start := off + i
+			end := start + len(cleaned)
+			if (start == 0 || !isWordByte(lower[start-1])) && (end == len(lower) || !isWordByte(lower[end])) {
+				return true
+			}
+			off = start + 1
+		}
+		return false
+	}
+	return regexp.MustCompile(`\b` + regexp.QuoteMeta(cleaned) + `\b`).FindStringIndex(lower) != nil
+}
+
 // containsAny returns the subset of items whose (case-insensitive) word-bounded
 // form appears in text, preserving the original casing of matched items.
 func containsAny(text string, items []string) []string {
@@ -24,8 +47,7 @@ func containsAny(text string, items []string) []string {
 		if cleaned == "" {
 			continue
 		}
-		rx := regexp.MustCompile(`\b` + regexp.QuoteMeta(cleaned) + `\b`)
-		if rx.FindStringIndex(lower) != nil {
+		if containsWord(lower, cleaned) {
 			out = append(out, item)
 		}
 	}

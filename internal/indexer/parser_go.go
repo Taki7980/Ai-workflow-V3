@@ -33,6 +33,9 @@ func (goASTSymbolParser) Parse(source []byte, relativePath, digest string) ([]Sy
 			p := fset.Position(x.Pos())
 			e := fset.Position(x.End())
 			out = append(out, Symbol{Name: x.Name.Name, Kind: "type", Path: relativePath, Line: p.Line, EndLine: e.Line, SHA256: digest})
+			return false
+		case *ast.ImportSpec, *ast.FieldList:
+			return false
 		}
 		return true
 	})

@@ -13,10 +13,95 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Taki7980/ai-workflow-v3/internal/procx"
 	"github.com/Taki7980/ai-workflow-v3/internal/storage"
 	"github.com/Taki7980/ai-workflow-v3/internal/workspace"
 )
+
+type statusCacheKey struct{}
+
+type fpCall struct {
+	done chan struct{}
+	fp   string
+	head *string
+	err  error
+}
+
+type statusCall struct {
+	done chan struct{}
+	st   Status
+}
+
+type statusCache struct {
+	mu      sync.Mutex
+	repoFP  map[string]*fpCall
+	graphSt map[string]*statusCall
+	scipSt  map[string]*statusCall
+}
+
+// WithStatusCache attaches a request-scoped single-flight cache for
+// RepoFingerprint, GraphStatus, and ScipStatus. Callers must only share the
+// returned context within one read-only request.
+func WithStatusCache(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if statusCacheFrom(ctx) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, statusCacheKey{}, &statusCache{
+		repoFP:  make(map[string]*fpCall),
+		graphSt: make(map[string]*statusCall),
+		scipSt:  make(map[string]*statusCall),
+	})
+}
+
+func statusCacheFrom(ctx context.Context) *statusCache {
+	if ctx == nil {
+		return nil
+	}
+	c, _ := ctx.Value(statusCacheKey{}).(*statusCache)
+	return c
+}
+
+func (c *statusCache) getRepoFP(ctx context.Context, key string, fn func() (string, *string, error)) (string, *string, error) {
+	c.mu.Lock()
+	call, ok := c.repoFP[key]
+	if !ok {
+		call = &fpCall{done: make(chan struct{})}
+		c.repoFP[key] = call
+		c.mu.Unlock()
+		call.fp, call.head, call.err = fn()
+		close(call.done)
+		return call.fp, call.head, call.err
+	}
+	c.mu.Unlock()
+	select {
+	case <-call.done:
+		return call.fp, call.head, call.err
+	case <-ctx.Done():
+		return "", nil, ctx.Err()
+	}
+}
+
+func (c *statusCache) getStatus(ctx context.Context, m map[string]*statusCall, key string, fn func() Status) Status {
+	c.mu.Lock()
+	call, ok := m[key]
+	if !ok {
+		call = &statusCall{done: make(chan struct{})}
+		m[key] = call
+		c.mu.Unlock()
+		call.st = fn()
+		close(call.done)
+		return call.st
+	}
+	c.mu.Unlock()
+	select {
+	case <-call.done:
+		return call.st
+	case <-ctx.Done():
+		return Status{Reason: ctx.Err().Error()}
+	}
+}
 
 const manifestSchema = 1
 
@@ -90,38 +175,42 @@ func hashFile(p string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func gitHead(ctx context.Context, dir string) *string {
-	out, err := procx.Output(ctx, procx.Cmd{Argv: []string{"git", "rev-parse", "HEAD"}, Dir: dir, Env: procx.InheritEnv(), Timeout: 4 * time.Second, MaxStdout: 4096})
-	if err != nil {
-		return nil
-	}
-	h := strings.TrimSpace(string(out))
-	return &h
-}
-
 // RepoFingerprint hashes git HEAD plus the content state of every changed
 // path. Control state under ai-workspace/ is excluded so writing manifests,
 // briefs or handoffs never makes the repository look changed.
 // A failed or timed-out git status returns an error: freshness fails closed.
 func RepoFingerprint(ctx context.Context, root string) (fingerprint string, head *string, err error) {
-	head = gitHead(ctx, root)
-	status, err := workspace.GitStatusErr(ctx, root)
-	if err != nil {
-		return "", nil, err
-	}
-	changed := []string{}
-	for _, p := range status {
-		if !strings.HasPrefix(p, "ai-workspace/") {
-			changed = append(changed, p)
+	compute := func() (string, *string, error) {
+		var h *string
+		if hs, ok := workspace.ResolveGitHead(ctx, root); ok && hs != "" {
+			h = &hs
 		}
+		status, err := workspace.GitStatusErr(ctx, root)
+		if err != nil {
+			return "", nil, err
+		}
+		changed := []string{}
+		for _, p := range status {
+			if !strings.HasPrefix(p, "ai-workspace/") {
+				changed = append(changed, p)
+			}
+		}
+		b, _ := workspace.CanonicalJSON(map[string]any{
+			"schema":        1,
+			"git_head":      h,
+			"changed_files": workspace.ChangedStateWithContext(ctx, root, changed),
+		})
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:]), h, nil
 	}
-	b, _ := workspace.CanonicalJSON(map[string]any{
-		"schema":        1,
-		"git_head":      head,
-		"changed_files": workspace.ChangedState(root, changed),
-	})
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), head, nil
+	if c := statusCacheFrom(ctx); c != nil {
+		abs, err := filepath.Abs(root)
+		if err != nil {
+			abs = root
+		}
+		return c.getRepoFP(ctx, filepath.Clean(abs), compute)
+	}
+	return compute()
 }
 
 func now() string { return time.Now().UTC().Format("2006-01-02T15:04:05Z") }
@@ -229,66 +318,78 @@ func provenance(ctx context.Context, ws, rel, fp string, head *string) string {
 
 // GraphStatus checks graph.db bytes and provenance against the repository.
 func GraphStatus(ctx context.Context, ws, rel string) Status {
-	dir, err := GraphDir(ws, rel)
-	if err != nil {
-		return Status{Reason: "unsafe graph state path: " + err.Error()}
+	compute := func() Status {
+		dir, err := GraphDir(ws, rel)
+		if err != nil {
+			return Status{Reason: "unsafe graph state path: " + err.Error()}
+		}
+		st := Status{DataDir: dir}
+		fail := func(r string) Status { st.Reason = r; return st }
+		db := filepath.Join(dir, "graph.db")
+		if !isFile(db) {
+			return fail("graph.db is missing")
+		}
+		if !isFile(filepath.Join(dir, "manifest.json")) {
+			return fail("manifest.json is missing")
+		}
+		var m GraphManifest
+		if r := readManifest(dir, rel, &m); r != "" {
+			return fail(r)
+		}
+		if sum, err := sha256File(db); err != nil {
+			return fail("graph.db is unreadable")
+		} else if sum != m.GraphSHA256 {
+			return fail("graph hash mismatch")
+		}
+		if r := provenance(ctx, ws, rel, m.RepositoryFingerprint, m.GitHead); r != "" {
+			return fail(r)
+		}
+		st.Ready, st.Reason = true, "graph provenance matches repository state"
+		return st
 	}
-	st := Status{DataDir: dir}
-	fail := func(r string) Status { st.Reason = r; return st }
-	db := filepath.Join(dir, "graph.db")
-	if !isFile(db) {
-		return fail("graph.db is missing")
+	if c := statusCacheFrom(ctx); c != nil {
+		return c.getStatus(ctx, c.graphSt, ws+"\x00"+normRel(rel), compute)
 	}
-	if !isFile(filepath.Join(dir, "manifest.json")) {
-		return fail("manifest.json is missing")
-	}
-	var m GraphManifest
-	if r := readManifest(dir, rel, &m); r != "" {
-		return fail(r)
-	}
-	if sum, err := sha256File(db); err != nil {
-		return fail("graph.db is unreadable")
-	} else if sum != m.GraphSHA256 {
-		return fail("graph hash mismatch")
-	}
-	if r := provenance(ctx, ws, rel, m.RepositoryFingerprint, m.GitHead); r != "" {
-		return fail(r)
-	}
-	st.Ready, st.Reason = true, "graph provenance matches repository state"
-	return st
+	return compute()
 }
 
 // ScipStatus checks index.scip/index.json bytes and provenance.
 func ScipStatus(ctx context.Context, ws, rel string) Status {
-	dir, err := ScipDir(ws, rel)
-	if err != nil {
-		return Status{Reason: "unsafe SCIP state path: " + err.Error()}
+	compute := func() Status {
+		dir, err := ScipDir(ws, rel)
+		if err != nil {
+			return Status{Reason: "unsafe SCIP state path: " + err.Error()}
+		}
+		st := Status{DataDir: dir}
+		fail := func(r string) Status { st.Reason = r; return st }
+		idx, js := filepath.Join(dir, "index.scip"), filepath.Join(dir, "index.json")
+		if !isFile(idx) {
+			return fail("index.scip is missing")
+		}
+		if !isFile(filepath.Join(dir, "manifest.json")) {
+			return fail("manifest.json is missing")
+		}
+		if !isFile(js) {
+			return fail("index.json is missing")
+		}
+		var m ScipManifest
+		if r := readManifest(dir, rel, &m); r != "" {
+			return fail(r)
+		}
+		if sum, err := sha256File(idx); err != nil || sum != m.IndexSHA256 {
+			return fail("SCIP index hash mismatch")
+		}
+		if sum, err := sha256File(js); err != nil || sum != m.JSONSHA256 {
+			return fail("SCIP JSON hash mismatch")
+		}
+		if r := provenance(ctx, ws, rel, m.RepositoryFingerprint, m.GitHead); r != "" {
+			return fail(r)
+		}
+		st.Ready, st.Reason = true, "SCIP provenance matches repository state"
+		return st
 	}
-	st := Status{DataDir: dir}
-	fail := func(r string) Status { st.Reason = r; return st }
-	idx, js := filepath.Join(dir, "index.scip"), filepath.Join(dir, "index.json")
-	if !isFile(idx) {
-		return fail("index.scip is missing")
+	if c := statusCacheFrom(ctx); c != nil {
+		return c.getStatus(ctx, c.scipSt, ws+"\x00"+normRel(rel), compute)
 	}
-	if !isFile(filepath.Join(dir, "manifest.json")) {
-		return fail("manifest.json is missing")
-	}
-	if !isFile(js) {
-		return fail("index.json is missing")
-	}
-	var m ScipManifest
-	if r := readManifest(dir, rel, &m); r != "" {
-		return fail(r)
-	}
-	if sum, err := sha256File(idx); err != nil || sum != m.IndexSHA256 {
-		return fail("SCIP index hash mismatch")
-	}
-	if sum, err := sha256File(js); err != nil || sum != m.JSONSHA256 {
-		return fail("SCIP JSON hash mismatch")
-	}
-	if r := provenance(ctx, ws, rel, m.RepositoryFingerprint, m.GitHead); r != "" {
-		return fail(r)
-	}
-	st.Ready, st.Reason = true, "SCIP provenance matches repository state"
-	return st
+	return compute()
 }

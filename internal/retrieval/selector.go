@@ -129,13 +129,18 @@ func SelectMMR[T any](candidates []Candidate[T], options SelectorOptions) (Selec
 	}
 	pool = append(pool, optional[:remainingSlots]...)
 
+	var tokBuf []string
 	for i := range pool {
-		pool[i].tokenSet = tokenSet(pool[i].Text)
+		tokBuf = appendTokens(tokBuf[:0], pool[i].Text)
+		set := make(map[string]struct{}, len(tokBuf))
+		for _, tok := range tokBuf {
+			set[tok] = struct{}{}
+		}
+		pool[i].tokenSet = set
 	}
 
 	result := Selection[T]{Items: []Candidate[T]{}}
-	selectedSets := make([]map[string]struct{}, 0, len(pool))
-	selected := map[string]struct{}{}
+	isSelected := make([]bool, len(pool))
 
 	if options.MandatoryRequired {
 		requiredTokens := 0
@@ -145,27 +150,45 @@ func SelectMMR[T any](candidates []Candidate[T], options SelectorOptions) (Selec
 		if requiredTokens > options.MaxTokens {
 			return Selection[T]{}, ErrRequiredEvidenceOverBudget
 		}
-		for _, candidate := range required {
-			result.Items = append(result.Items, candidate.Candidate)
-			result.UsedTokens += candidate.EstimatedTokens
-			selected[candidate.Key] = struct{}{}
-			selectedSets = append(selectedSets, candidate.tokenSet)
+		for i := range required {
+			result.Items = append(result.Items, required[i].Candidate)
+			result.UsedTokens += required[i].EstimatedTokens
+			isSelected[i] = true
 		}
 	}
 
 	maxRelevance := 0.0
-	for _, candidate := range pool {
-		if _, ok := selected[candidate.Key]; ok {
+	for i := range pool {
+		if isSelected[i] {
 			continue
 		}
-		if candidate.Relevance > maxRelevance {
-			maxRelevance = candidate.Relevance
+		if pool[i].Relevance > maxRelevance {
+			maxRelevance = pool[i].Relevance
 		}
 	}
 	if maxRelevance <= 0 {
 		return result, nil
 	}
 
+	normalized := make([]float64, len(pool))
+	maxSim := make([]float64, len(pool))
+	for i := range pool {
+		if isSelected[i] || pool[i].Relevance <= 0 {
+			continue
+		}
+		normalized[i] = pool[i].Relevance / maxRelevance
+		if options.MandatoryRequired && options.Lambda < 1 && result.UsedTokens+pool[i].EstimatedTokens <= options.MaxTokens {
+			m := 0.0
+			for j := range required {
+				if sim := Jaccard(pool[i].tokenSet, pool[j].tokenSet); sim > m {
+					m = sim
+				}
+			}
+			maxSim[i] = m
+		}
+	}
+
+	oneMinusLambda := 1 - options.Lambda
 	for {
 		best := -1
 		bestMMR := 0.0
@@ -173,10 +196,10 @@ func SelectMMR[T any](candidates []Candidate[T], options SelectorOptions) (Selec
 		haveBest := false
 
 		for i := range pool {
-			candidate := pool[i]
-			if _, ok := selected[candidate.Key]; ok {
+			if isSelected[i] {
 				continue
 			}
+			candidate := pool[i]
 			if candidate.Relevance <= 0 {
 				continue
 			}
@@ -184,15 +207,7 @@ func SelectMMR[T any](candidates []Candidate[T], options SelectorOptions) (Selec
 				continue
 			}
 
-			normalized := candidate.Relevance / maxRelevance
-			maxSimilarity := 0.0
-			for _, set := range selectedSets {
-				if similarity := Jaccard(candidate.tokenSet, set); similarity > maxSimilarity {
-					maxSimilarity = similarity
-				}
-			}
-			score := options.Lambda*normalized - (1-options.Lambda)*maxSimilarity
-
+			score := options.Lambda*normalized[i] - oneMinusLambda*maxSim[i]
 			if !haveBest ||
 				score > bestMMR ||
 				(score == bestMMR && candidate.Relevance > bestRelevance) ||
@@ -207,21 +222,22 @@ func SelectMMR[T any](candidates []Candidate[T], options SelectorOptions) (Selec
 		if !haveBest {
 			break
 		}
-		candidate := pool[best]
-		result.Items = append(result.Items, candidate.Candidate)
-		result.UsedTokens += candidate.EstimatedTokens
-		selected[candidate.Key] = struct{}{}
-		selectedSets = append(selectedSets, candidate.tokenSet)
+		isSelected[best] = true
+		result.Items = append(result.Items, pool[best].Candidate)
+		result.UsedTokens += pool[best].EstimatedTokens
+		if oneMinusLambda == 0 {
+			continue
+		}
+		bestSet := pool[best].tokenSet
+		for i := range pool {
+			if isSelected[i] || pool[i].Relevance <= 0 || result.UsedTokens+pool[i].EstimatedTokens > options.MaxTokens {
+				continue
+			}
+			if sim := Jaccard(pool[i].tokenSet, bestSet); sim > maxSim[i] {
+				maxSim[i] = sim
+			}
+		}
 	}
 
 	return result, nil
-}
-
-// tokenSet tokenizes text and returns the resulting tokens as a set.
-func tokenSet(text string) map[string]struct{} {
-	out := map[string]struct{}{}
-	for _, token := range Tokenize(text) {
-		out[token] = struct{}{}
-	}
-	return out
 }

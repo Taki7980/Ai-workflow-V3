@@ -1,7 +1,7 @@
 package indexer
 
 import (
-	"bufio"
+	"bytes"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -49,16 +49,25 @@ func (regexSymbolParser) Name() string { return "regex" }
 // Supports reports that this fallback parser handles every file extension.
 func (regexSymbolParser) Supports(string) bool { return true }
 
-// Parse extracts symbols from source using regexSymbols.
+// Parse extracts symbols from source using regexSymbolsBytes.
 func (regexSymbolParser) Parse(source []byte, relativePath, digest string) ([]Symbol, error) {
-	return regexSymbols(string(source), relativePath, digest), nil
+	return regexSymbolsBytes(source, relativePath, digest), nil
 }
 
 // regexSymbols scans text line by line, matching the declaration patterns for
 // the file's language and returning a Symbol for each match.
 func regexSymbols(text, rel, digest string) []Symbol {
+	return regexSymbolsBytes([]byte(text), rel, digest)
+}
+
+func regexSymbolsBytes(source []byte, rel, digest string) []Symbol {
 	ext := strings.ToLower(filepath.Ext(rel))
-	res := []*regexp.Regexp{declRE, goFuncRE}
+	var resBuf [6]*regexp.Regexp
+	res := resBuf[:0]
+	res = append(res, declRE)
+	if ext == ".go" {
+		res = append(res, goFuncRE)
+	}
 	if !noMethods[ext] {
 		res = append(res, methodRE)
 	}
@@ -69,15 +78,37 @@ func regexSymbols(text, rel, digest string) []Symbol {
 		res = append(res, cFuncRE)
 	}
 	out := []Symbol{}
-	scan := bufio.NewScanner(strings.NewReader(text))
-	scan.Buffer(make([]byte, 0, 64<<10), 4<<20) // minified bundles have megabyte lines
-	line := 0
-	for scan.Scan() {
-		line++
-		s := scan.Text()
+	rem := source
+	lineNum := 0
+	for len(rem) > 0 {
+		lineNum++
+		nl := bytes.IndexByte(rem, '\n')
+		var line []byte
+		if nl >= 0 {
+			line = rem[:nl]
+			rem = rem[nl+1:]
+		} else {
+			line = rem
+			rem = nil
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		// Skip empty lines and non-declaration leading tokens before invoking RE2.
+		i := 0
+		for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i == len(line) {
+			continue
+		}
+		switch line[i] {
+		case '/', '#', '-', '}', ')', ']', '{', '(', '[', '"', '\'', '`', ';', '.', '!', '=', '+':
+			continue
+		}
 		for _, re := range res {
-			if m := re.FindStringSubmatch(s); len(m) >= 2 && !notSymbol[m[1]] {
-				out = append(out, Symbol{Name: m[1], Kind: "symbol", Path: rel, Line: line, SHA256: digest})
+			if m := re.FindSubmatch(line); len(m) >= 2 && !notSymbol[string(m[1])] {
+				out = append(out, Symbol{Name: string(m[1]), Kind: "symbol", Path: rel, Line: lineNum, SHA256: digest})
 				break
 			}
 		}

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Taki7980/ai-workflow-v3/internal/capability"
@@ -18,6 +19,7 @@ import (
 	"github.com/Taki7980/ai-workflow-v3/internal/retrieval"
 	"github.com/Taki7980/ai-workflow-v3/internal/routing"
 	"github.com/Taki7980/ai-workflow-v3/internal/storage"
+	"github.com/Taki7980/ai-workflow-v3/internal/structural"
 	"github.com/Taki7980/ai-workflow-v3/internal/telemetry"
 	"github.com/Taki7980/ai-workflow-v3/internal/workspace"
 )
@@ -42,32 +44,55 @@ type Options struct {
 }
 
 // loadIndexes returns the included repositories, their loadable indexes,
-// the index-file map used for the workspace fingerprint (nil when no index
-// loaded), and the repositories whose index could not be loaded.
-func loadIndexes(root string, reg workspace.Registry) ([]workspace.Repository, map[string]any, map[string]indexer.Index, []string) {
+// and the repositories whose index could not be loaded.
+func loadIndexes(root string, reg workspace.Registry) ([]workspace.Repository, map[string]indexer.Index, []string) {
 	included := []workspace.Repository{}
-	indexes := map[string]indexer.Index{}
-	missing := []string{}
 	for _, repo := range reg.Repositories {
-		if !repo.Included {
-			continue
+		if repo.Included {
+			included = append(included, repo)
 		}
-		included = append(included, repo)
+	}
+	indexes := make(map[string]indexer.Index, len(included))
+	missing := []string{}
+	if len(included) == 0 {
+		return included, indexes, missing
+	}
+	if len(included) == 1 {
+		repo := included[0]
 		idx, err := indexer.Load(root, repo)
 		if err != nil {
 			missing = append(missing, repo.RelativePath)
+		} else {
+			indexes[repo.RelativePath] = idx
+		}
+		return included, indexes, missing
+	}
+	loadedIdx := make([]indexer.Index, len(included))
+	loadedErr := make([]error, len(included))
+	jobs := make(chan int, len(included))
+	for i := range included {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range min(len(included), 4) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				loadedIdx[i], loadedErr[i] = indexer.Load(root, included[i])
+			}
+		}()
+	}
+	wg.Wait()
+	for i, repo := range included {
+		if loadedErr[i] != nil {
+			missing = append(missing, repo.RelativePath)
 			continue
 		}
-		indexes[repo.RelativePath] = idx
+		indexes[repo.RelativePath] = loadedIdx[i]
 	}
-	var indexFiles map[string]any
-	if len(indexes) > 0 {
-		indexFiles = map[string]any{}
-		for rel, idx := range indexes {
-			indexFiles[rel] = idx.Files
-		}
-	}
-	return included, indexFiles, indexes, missing
+	return included, indexes, missing
 }
 
 // LastBriefPath is where non-answer briefs are persisted for downstream tools.
@@ -128,18 +153,41 @@ func Build(ctx context.Context, root, task string, opt Options) (Packet, error) 
 	if err != nil {
 		return Packet{}, err
 	}
+	ctx = structural.WithStatusCache(workspace.WithGitCache(ctx))
 	decision := routing.Classify(task, cfg)
 	plan := routing.PlanRetrievalWithAnchors(task, decision, opt.Symbol, opt.Endpoint)
-	status := providers.Detect(root, cfg, reg)
+
+	var (
+		status   providers.Status
+		changed  []string
+		included []workspace.Repository
+		indexes  map[string]indexer.Index
+		missing  []string
+		wg1      sync.WaitGroup
+	)
+	wg1.Add(2)
+	go func() {
+		defer wg1.Done()
+		status = providers.DetectWithContext(ctx, root, cfg, reg)
+	}()
+	go func() {
+		defer wg1.Done()
+		included, indexes, missing = loadIndexes(root, reg)
+	}()
+	if len(opt.ChangedFiles) == 0 {
+		wg1.Add(1)
+		go func() {
+			defer wg1.Done()
+			changed = workspace.ChangedFiles(ctx, root, reg)
+		}()
+	} else {
+		changed = opt.ChangedFiles
+	}
+	wg1.Wait()
+
 	provider := providers.ExecutionProvider(decision.Lane, cfg, status)
 
-	changed := opt.ChangedFiles
-	if len(changed) == 0 {
-		changed = workspace.ChangedFiles(ctx, root, reg)
-	}
-
 	g := &gathered{}
-	included, indexFiles, indexes, missing := loadIndexes(root, reg)
 	enabled, maxPrimary, maxExpansions, rels := cfg.Workspace.Hierarchical.Resolved()
 	route := workspace.Route(root, reg.Repositories, strings.Join([]string{task, opt.Symbol, opt.Endpoint}, " "), changed, workspace.RouteOptions{
 		Enabled: enabled, MaxPrimary: maxPrimary, MaxExpansions: maxExpansions, Relationships: rels,
@@ -165,13 +213,17 @@ func Build(ctx context.Context, root, task string, opt Options) (Packet, error) 
 		}
 	}
 	expected := map[string]bool{}
+	routedRels := map[string]bool{}
 	roots := []string{}
 	for _, repo := range included {
 		expected[repo.RepositoryID] = true
+		routedRels[repo.RelativePath] = true
 		roots = append(roots, filepath.Join(root, filepath.FromSlash(repo.RelativePath)))
 	}
 	for _, rel := range missing {
-		g.note("index unavailable: %s (run `ai-workflow index`)", rel)
+		if routedRels[rel] {
+			g.note("index unavailable: %s (run `ai-workflow index`)", rel)
+		}
 	}
 	latency := map[string]float64{}
 	stage := func(name string, start time.Time) {
@@ -189,16 +241,71 @@ func Build(ctx context.Context, root, task string, opt Options) (Packet, error) 
 		learned, learnPath = &dec, path
 	}
 	query := strings.TrimSpace(strings.Join([]string{task, opt.Symbol, opt.Endpoint}, " "))
-	t := time.Now()
-	gatherIndex(g, root, query, included, indexes, cfg)
-	gatherNamed(g, root, query, included, indexes, cfg.Context.Snippet())
-	stage("index", t)
-	t = time.Now()
-	gatherTargeted(ctx, g, root, task, query, included, indexes, cfg.Context.MaxResultsPerSource, cfg.Context.Snippet())
-	stage("targeted_source", t)
-	t = time.Now()
-	gatherMemory(g, root, query, cfg)
-	stage("memory", t)
+
+	var (
+		gIdx              = &gathered{}
+		gMem              = &gathered{}
+		rawTargeted       []string
+		targetedFallback  string
+		targetedAttempted bool
+		coChanged         []workspace.CoChange
+		wsState           workspace.State
+		indexMS           float64
+		targetedMS        float64
+		memMS             float64
+		wg2               sync.WaitGroup
+	)
+	wg2.Add(4)
+	go func() {
+		defer wg2.Done()
+		t := time.Now()
+		gatherIndex(gIdx, root, query, included, indexes, cfg)
+		gatherNamed(gIdx, root, query, included, indexes, cfg.Context.Snippet())
+		indexMS = float64(time.Since(t).Microseconds()) / 1000
+	}()
+	go func() {
+		defer wg2.Done()
+		t := time.Now()
+		rawTargeted, targetedFallback, targetedAttempted = fetchTargetedRaw(ctx, root, query, included, indexes, cfg.Context.MaxResultsPerSource)
+		targetedMS = float64(time.Since(t).Microseconds()) / 1000
+	}()
+	go func() {
+		defer wg2.Done()
+		t := time.Now()
+		gatherMemory(gMem, root, query, cfg)
+		memMS = float64(time.Since(t).Microseconds()) / 1000
+	}()
+	go func() {
+		defer wg2.Done()
+		var indexDigestPtr *string
+		if len(indexes) > 0 {
+			d := indexer.IndexStateDigest(indexes)
+			indexDigestPtr = &d
+		}
+		wsState = workspace.FingerprintWithIndexDigest(ctx, root, indexDigestPtr, changed)
+	}()
+	if decision.Lane != model.LaneAnswer && len(changed) > 0 {
+		wg2.Add(1)
+		go func() {
+			defer wg2.Done()
+			coChanged = workspace.CoChanged(ctx, root, reg, changed, 5)
+		}()
+	}
+	wg2.Wait()
+
+	g.items = append(g.items, gIdx.items...)
+	g.attempted = append(g.attempted, gIdx.attempted...)
+	g.fallbacks = append(g.fallbacks, gIdx.fallbacks...)
+	g.stale += gIdx.stale
+	g.fileLines = gIdx.fileLines
+	applyTargetedRaw(g, task, rawTargeted, targetedFallback, targetedAttempted, indexes, cfg.Context.MaxResultsPerSource, cfg.Context.Snippet())
+	g.items = append(g.items, gMem.items...)
+	g.attempted = append(g.attempted, gMem.attempted...)
+	g.fallbacks = append(g.fallbacks, gMem.fallbacks...)
+	latency["index"] = indexMS
+	latency["targeted_source"] = targetedMS
+	latency["memory"] = memMS
+
 	skipped, providerErrors := map[string]string{}, map[string]string{}
 	// V2 early sufficiency gate: specialist providers run only when the base
 	// evidence (index, targeted source, memory) is insufficient.
@@ -206,6 +313,7 @@ func Build(ctx context.Context, root, task string, opt Options) (Packet, error) 
 	if _, _, _, noEarlyStop := cfg.Context.Experiments.Policy(); noEarlyStop {
 		base.Sufficient = false
 	}
+	var t time.Time
 	switch {
 	case plan.UseSemantic && base.Sufficient:
 		skipped["semantic"] = "base evidence sufficient"
@@ -280,10 +388,6 @@ func Build(ctx context.Context, root, task string, opt Options) (Packet, error) 
 	if status.RTK {
 		compression = "rtk"
 	}
-	var coChanged []workspace.CoChange
-	if decision.Lane != model.LaneAnswer && len(changed) > 0 {
-		coChanged = workspace.CoChanged(ctx, root, reg, changed, 5)
-	}
 	p := Packet{
 		Task:              task,
 		RouteDecision:     decision,
@@ -295,7 +399,7 @@ func Build(ctx context.Context, root, task string, opt Options) (Packet, error) 
 			RetrievalIntent:       string(plan.Intent),
 			RetrievalReason:       plan.Reason,
 			WorkspaceRoots:        roots,
-			WorkspaceState:        workspace.Fingerprint(ctx, root, indexFiles, changed),
+			WorkspaceState:        wsState,
 			EvidenceState:         state,
 			EvidenceContract:      EvidenceContract{Schema: "evidence-v1", SelectedCount: len(selected), Authority: "evidence_only"},
 			Sufficiency:           SufficiencyReport{Sufficiency: final, StructuralPatterns: patterns},
@@ -336,7 +440,7 @@ func Build(ctx context.Context, root, task string, opt Options) (Packet, error) 
 	if opt.Trace || (!opt.ReadOnly && decision.Lane != model.LaneAnswer) {
 		if telemetry.Enabled(cfg, decision.Lane, opt.Trace) {
 			stage("total", began)
-			record(ctx, root, task, cfg, &p, g.items, selected, included, latency, g.stale)
+			record(ctx, root, task, cfg, reg, &p, g.items, selected, included, latency, g.stale)
 		}
 	}
 	if decision.Lane == model.LaneAnswer || opt.ReadOnly {

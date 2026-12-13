@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Taki7980/ai-workflow-v3/internal/config"
@@ -38,10 +39,24 @@ type gathered struct {
 	attempted []string
 	fallbacks []string
 	stale     int
+	fileLines map[string][]string
 }
 
 func (g *gathered) note(format string, args ...any) {
 	g.fallbacks = append(g.fallbacks, fmt.Sprintf(format, args...))
+}
+
+func (g *gathered) cachedFreshLines(root, repo, rel, want string) ([]string, bool) {
+	if g.fileLines == nil {
+		g.fileLines = make(map[string][]string)
+	}
+	key := repo + "\x00" + rel
+	if lines, seen := g.fileLines[key]; seen {
+		return lines, true
+	}
+	lines := freshLines(root, repo, rel, want)
+	g.fileLines[key] = lines
+	return lines, false
 }
 
 // compactJSON encodes v without HTML escaping or trailing newline.
@@ -99,18 +114,24 @@ func demoteTests(query string, hits []indexer.Hit) {
 // whose content hash no longer matches the index is never served.
 func gatherIndex(g *gathered, root, query string, repos []workspace.Repository, indexes map[string]indexer.Index, cfg config.Config) {
 	g.attempted = append(g.attempted, "lightweight_index")
-	ids := map[string]string{}
+	ids := make(map[string]string, len(repos))
+	routedIndexes := make(map[string]indexer.Index, len(repos))
 	for _, r := range repos {
 		ids[r.RelativePath] = r.RepositoryID
+		if idx, ok := indexes[r.RelativePath]; ok {
+			routedIndexes[r.RelativePath] = idx
+		}
 	}
-	files := map[string][]string{}
 	stale := map[string]int{}
 	defer func() {
 		for _, repo := range slices.Sorted(maps.Keys(stale)) {
 			g.note("index stale: %s (%d files)", repo, stale[repo])
 		}
 	}()
-	hits := indexer.Search(query, indexes, cfg.Context.Selector.MaxSelectorCandidates)
+	if len(routedIndexes) == 0 {
+		return
+	}
+	hits := indexer.Search(query, routedIndexes, cfg.Context.Selector.MaxSelectorCandidates)
 	demoteTests(query, hits)
 	perFile := map[string]int{}
 	for _, hit := range hits {
@@ -121,14 +142,10 @@ func gatherIndex(g *gathered, root, query string, repos []workspace.Repository, 
 		if perFile[key]++; perFile[key] > maxHitsPerFile {
 			continue
 		}
-		lines, seen := files[key]
-		if !seen {
-			lines = freshLines(root, hit.Repository, hit.Path, indexes[hit.Repository].Files[hit.Path].SHA256)
-			files[key] = lines
-			if lines == nil {
-				stale[hit.Repository]++
-				g.stale++
-			}
+		lines, seen := g.cachedFreshLines(root, hit.Repository, hit.Path, routedIndexes[hit.Repository].Files[hit.Path].SHA256)
+		if !seen && lines == nil {
+			stale[hit.Repository]++
+			g.stale++
 		}
 		if lines == nil {
 			continue
@@ -148,20 +165,38 @@ func gatherIndex(g *gathered, root, query string, repos []workspace.Repository, 
 
 var namedFileRE = regexp.MustCompile(`[\w./-]*\w\.[A-Za-z0-9]+`)
 
-// gatherNamed adds the head of each non-code file the task names ("typo in
-// README.md"): the symbol index never covers such files, yet the task points
-// straight at them. Read live, so always fresh; ranked with the best hit.
+// gatherNamed adds the head of each file the task explicitly names ("typo in
+// README.md" or a zero-symbol code file missing from lightweight_index).
+// Indexed files must match their stored SHA-256; non-indexed files are read live.
 func gatherNamed(g *gathered, root, query string, repos []workspace.Repository, indexes map[string]indexer.Index, snippet int) {
 	top := 1.0
+	alreadyGathered := map[string]bool{}
 	for _, it := range g.items {
 		top = max(top, it.Score)
+		if it.Source == "lightweight_index" {
+			repo, _ := it.Metadata["repository"].(string)
+			p, _ := it.Metadata["path"].(string)
+			alreadyGathered[repo+"\x00"+p] = true
+		}
 	}
 	for _, rel := range namedFileRE.FindAllString(query, 3) {
 		if !filepath.IsLocal(filepath.FromSlash(rel)) {
 			continue
 		}
 		for _, r := range repos {
-			if _, indexed := indexes[r.RelativePath].Files[rel]; indexed {
+			if alreadyGathered[r.RelativePath+"\x00"+rel] {
+				break
+			}
+			if fs, indexed := indexes[r.RelativePath].Files[rel]; indexed {
+				lines, _ := g.cachedFreshLines(root, r.RelativePath, rel, fs.SHA256)
+				if lines == nil {
+					break
+				}
+				window := strings.Join(lines[:min(len(lines), 2*snippet+1)], "\n")
+				g.items = append(g.items, model.ContextItem{
+					Source: "lightweight_index", Text: compactJSON(indexHeader{rel, "file", rel, 1, r.RelativePath}) + "\n" + window, Score: top,
+					Metadata: map[string]any{"repository": r.RelativePath, "repository_id": r.RepositoryID, "path": rel, "line": 1, "kind": "file"},
+				})
 				break
 			}
 			p := filepath.Join(root, filepath.FromSlash(r.RelativePath), filepath.FromSlash(rel))
@@ -173,7 +208,11 @@ func gatherNamed(g *gathered, root, query string, repos []workspace.Repository, 
 			if err != nil {
 				continue
 			}
-			lines := strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
+			s := string(b)
+			if strings.IndexByte(s, '\r') >= 0 {
+				s = strings.ReplaceAll(s, "\r\n", "\n")
+			}
+			lines := strings.Split(s, "\n")
 			window := strings.Join(lines[:min(len(lines), 2*snippet+1)], "\n")
 			g.items = append(g.items, model.ContextItem{
 				Source: "lightweight_index", Text: compactJSON(indexHeader{rel, "file", rel, 1, r.RelativePath}) + "\n" + window, Score: top,
@@ -186,15 +225,22 @@ func gatherNamed(g *gathered, root, query string, repos []workspace.Repository, 
 
 // freshLines returns the file's lines when its SHA-256 matches want, else nil.
 func freshLines(root, repo, rel, want string) []string {
+	if want == "" {
+		return nil
+	}
 	b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(repo), filepath.FromSlash(rel)))
-	if err != nil || want == "" {
+	if err != nil {
 		return nil
 	}
 	sum := sha256.Sum256(b)
 	if hex.EncodeToString(sum[:]) != want {
 		return nil
 	}
-	return strings.Split(strings.ReplaceAll(strings.ReplaceAll(string(b), "\r\n", "\n"), "\r", "\n"), "\n")
+	s := string(b)
+	if strings.IndexByte(s, '\r') >= 0 {
+		s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+	}
+	return strings.Split(s, "\n")
 }
 
 var identRE = regexp.MustCompile(`[A-Za-z_][A-Za-z0-9_]*`)
@@ -219,15 +265,11 @@ func searchTerm(query string) string {
 	return best
 }
 
-// gatherTargeted adds targeted_source line matches via ripgrep, or a bounded
-// scan of indexed files when ripgrep is unavailable or fails. Matches inside
-// an already gathered index window of snippet lines are dropped.
-func gatherTargeted(ctx context.Context, g *gathered, root, task, query string, repos []workspace.Repository, indexes map[string]indexer.Index, limit, snippet int) {
+func fetchTargetedRaw(ctx context.Context, root, query string, repos []workspace.Repository, indexes map[string]indexer.Index, limit int) (lines []string, fallback string, attempted bool) {
 	term := searchTerm(query)
 	if term == "" || limit <= 0 {
-		return
+		return nil, "", false
 	}
-	g.attempted = append(g.attempted, "targeted_source")
 	rels := make([]string, 0, len(repos))
 	for _, r := range repos {
 		rels = append(rels, r.RelativePath)
@@ -236,14 +278,32 @@ func gatherTargeted(ctx context.Context, g *gathered, root, task, query string, 
 		// Over-fetch so code matches can outrank the path-sorted docs and
 		// READMEs that otherwise fill every slot.
 		if lines, err := ripgrep(ctx, rg, root, term, rels, limit*targetedOverfetch); err == nil {
-			addTargeted(g, codeFirst(uncovered(withoutEchoes(lines, task), g.items, snippet), indexes, limit))
-			return
+			return lines, "", true
 		}
-		g.note("ripgrep failed; file scan used")
+		fallback = "ripgrep failed; file scan used"
 	} else {
-		g.note("ripgrep unavailable; file scan used")
+		fallback = "ripgrep unavailable; file scan used"
 	}
-	addTargeted(g, codeFirst(uncovered(withoutEchoes(scan(root, term, rels, indexes, limit*targetedOverfetch), task), g.items, snippet), indexes, limit))
+	return scan(root, term, rels, indexes, limit*targetedOverfetch), fallback, true
+}
+
+func applyTargetedRaw(g *gathered, task string, lines []string, fallback string, attempted bool, indexes map[string]indexer.Index, limit, snippet int) {
+	if !attempted {
+		return
+	}
+	g.attempted = append(g.attempted, "targeted_source")
+	if fallback != "" {
+		g.note("%s", fallback)
+	}
+	addTargeted(g, codeFirst(uncovered(withoutEchoes(lines, task), g.items, snippet), indexes, limit))
+}
+
+// gatherTargeted adds targeted_source line matches via ripgrep, or a bounded
+// scan of indexed files when ripgrep is unavailable or fails. Matches inside
+// an already gathered index window of snippet lines are dropped.
+func gatherTargeted(ctx context.Context, g *gathered, root, task, query string, repos []workspace.Repository, indexes map[string]indexer.Index, limit, snippet int) {
+	lines, fallback, attempted := fetchTargetedRaw(ctx, root, query, repos, indexes, limit)
+	applyTargetedRaw(g, task, lines, fallback, attempted, indexes, limit, snippet)
 }
 
 // withoutEchoes drops "path:line: text" matches that quote the whole task,
@@ -343,44 +403,166 @@ func nestedUnder(repo string, all []string) []string {
 	return out
 }
 
-func ripgrep(ctx context.Context, rg, root, term string, repos []string, limit int) ([]string, error) {
+func ripgrepRepo(ctx context.Context, rg, root, term, repo string, allRepos []string, limit int) ([]string, error) {
+	// --sort path: rg's parallel walk otherwise reorders matches run to run.
+	args := []string{"-n", "--no-heading", "--color", "never", "--sort", "path", "-m", "2", "-F", "-i",
+		"--glob", "!ai-workspace/**", "--glob", "!**/.git/**", "--glob", "!**/node_modules/**",
+		"--glob", "!**/.venv/**", "--glob", "!**/venv/**", "--glob", "!**/__pycache__/**",
+		"--glob", "!**/dist/**", "--glob", "!**/build/**"}
+	for _, n := range nestedUnder(repo, allRepos) {
+		args = append(args, "--glob", "!"+n+"/**")
+	}
+	args = append(args, "--", term)
+	// SafeEnv drops RIPGREP_CONFIG_PATH, which could inject arbitrary rg flags.
+	res, err := procx.Run(ctx, procx.Cmd{Argv: append([]string{rg}, args...), Dir: filepath.Join(root, filepath.FromSlash(repo)),
+		Env: procx.SafeEnv(), Timeout: 6 * time.Second, MaxStdout: 4 << 20})
+	if err != nil {
+		return nil, err
+	}
+	if res.TimedOut || (res.ExitCode != 0 && res.ExitCode != 1) { // 1 = no match
+		return nil, fmt.Errorf("ripgrep failed (exit %d)", res.ExitCode)
+	}
 	out := []string{}
-	for _, repo := range repos {
-		// --sort path: rg's parallel walk otherwise reorders matches run to run.
-		args := []string{"-n", "--no-heading", "--color", "never", "--sort", "path", "-m", "2", "-F", "-i",
-			"--glob", "!ai-workspace/**", "--glob", "!**/.git/**", "--glob", "!**/node_modules/**"}
-		for _, n := range nestedUnder(repo, repos) {
-			args = append(args, "--glob", "!"+n+"/**")
+	sc := bufio.NewScanner(bytes.NewReader(res.Stdout))
+	for sc.Scan() && len(out) < limit {
+		parts := strings.SplitN(sc.Text(), ":", 3)
+		if len(parts) != 3 {
+			continue
 		}
-		args = append(args, "--", term)
-		// SafeEnv drops RIPGREP_CONFIG_PATH, which could inject arbitrary rg flags.
-		res, err := procx.Run(ctx, procx.Cmd{Argv: append([]string{rg}, args...), Dir: filepath.Join(root, filepath.FromSlash(repo)),
-			Env: procx.SafeEnv(), Timeout: 6 * time.Second, MaxStdout: 4 << 20})
-		if err != nil {
-			return nil, err
-		}
-		if res.TimedOut || (res.ExitCode != 0 && res.ExitCode != 1) { // 1 = no match
-			return nil, fmt.Errorf("ripgrep failed (exit %d)", res.ExitCode)
-		}
-		sc := bufio.NewScanner(bytes.NewReader(res.Stdout))
-		for sc.Scan() && len(out) < limit {
-			parts := strings.SplitN(sc.Text(), ":", 3)
-			if len(parts) != 3 {
-				continue
+		out = append(out, fmt.Sprintf("%s:%s: %s", prefix(repo, filepath.ToSlash(parts[0])), parts[1], strings.TrimSpace(parts[2])))
+	}
+	return out, nil
+}
+
+func ripgrep(ctx context.Context, rg, root, term string, repos []string, limit int) ([]string, error) {
+	if len(repos) == 0 || limit <= 0 {
+		return nil, nil
+	}
+	if len(repos) == 1 {
+		return ripgrepRepo(ctx, rg, root, term, repos[0], repos, limit)
+	}
+	repoLines := make([][]string, len(repos))
+	errs := make([]error, len(repos))
+	jobs := make(chan int, len(repos))
+	for i := range repos {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range min(len(repos), 4) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				repoLines[i], errs[i] = ripgrepRepo(ctx, rg, root, term, repos[i], repos, limit)
 			}
-			out = append(out, fmt.Sprintf("%s:%s: %s", prefix(repo, filepath.ToSlash(parts[0])), parts[1], strings.TrimSpace(parts[2])))
+		}()
+	}
+	wg.Wait()
+	out := make([]string, 0, limit)
+	for i := range repos {
+		if errs[i] != nil {
+			return nil, errs[i]
 		}
+		out = append(out, repoLines[i]...)
 		if len(out) >= limit {
-			break
+			return out[:limit], nil
 		}
 	}
 	return out, nil
 }
 
+func foldASCII(b byte) byte {
+	if 'A' <= b && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func indexFoldASCII(haystack, needleLower []byte) int {
+	n := len(needleLower)
+	if n == 0 {
+		return 0
+	}
+	if len(haystack) < n {
+		return -1
+	}
+	c0 := needleLower[0]
+	var c0Alt byte
+	hasAlt := false
+	if 'a' <= c0 && c0 <= 'z' {
+		c0Alt = c0 - ('a' - 'A')
+		hasAlt = true
+	}
+	limit := len(haystack) - n
+	for i := 0; i <= limit; {
+		if !hasAlt {
+			off := bytes.IndexByte(haystack[i:limit+1], c0)
+			if off < 0 {
+				return -1
+			}
+			i += off
+		} else {
+			for i <= limit && haystack[i] != c0 && haystack[i] != c0Alt {
+				i++
+			}
+			if i > limit {
+				return -1
+			}
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			if foldASCII(haystack[i+j]) != needleLower[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+		i++
+	}
+	return -1
+}
+
+func scanFileBytes(b []byte, prefixPath string, needleLower []byte) []string {
+	var hits []string
+	countedTo := 0
+	lineNo := 1
+	pos := 0
+	for pos < len(b) && len(hits) < 2 {
+		idx := indexFoldASCII(b[pos:], needleLower)
+		if idx < 0 {
+			break
+		}
+		matchAt := pos + idx
+		ls := 0
+		if nl := bytes.LastIndexByte(b[:matchAt], '\n'); nl >= 0 {
+			ls = nl + 1
+		}
+		le := len(b)
+		if nl := bytes.IndexByte(b[matchAt:], '\n'); nl >= 0 {
+			le = matchAt + nl
+		}
+		lineNo += bytes.Count(b[countedTo:ls], []byte{'\n'})
+		countedTo = ls
+		rawLine := b[ls:le]
+		if len(rawLine) > 0 && rawLine[len(rawLine)-1] == '\r' {
+			rawLine = rawLine[:len(rawLine)-1]
+		}
+		hits = append(hits, prefixPath+":"+strconv.Itoa(lineNo)+": "+strings.TrimSpace(string(rawLine)))
+		pos = le + 1
+	}
+	return hits
+}
+
 // scan matches term case-insensitively in indexed files (≤500 KB each).
 // ponytail: indexed files only (V2 walked every file); docs/config are missed without ripgrep — walk the tree if that matters.
 func scan(root, term string, repos []string, indexes map[string]indexer.Index, limit int) []string {
-	needle := strings.ToLower(term)
+	if limit <= 0 {
+		return nil
+	}
+	needle := []byte(strings.ToLower(term))
 	out := []string{}
 	for _, repo := range repos {
 		idx, ok := indexes[repo]
@@ -394,21 +576,54 @@ func scan(root, term string, repos []string, indexes map[string]indexer.Index, l
 			}
 		}
 		sort.Strings(paths)
-		for _, rel := range paths {
-			b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(repo), filepath.FromSlash(rel)))
-			if err != nil {
-				continue
-			}
-			perFile := 0
-			for i, line := range strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n") {
-				if strings.Contains(strings.ToLower(line), needle) {
-					out = append(out, prefix(repo, rel)+":"+strconv.Itoa(i+1)+": "+strings.TrimSpace(line))
-					perFile++
+		repoDir := filepath.Join(root, filepath.FromSlash(repo))
+		if len(paths) <= 16 {
+			for _, rel := range paths {
+				b, err := os.ReadFile(filepath.Join(repoDir, filepath.FromSlash(rel)))
+				if err != nil {
+					continue
+				}
+				for _, hit := range scanFileBytes(b, prefix(repo, rel), needle) {
+					out = append(out, hit)
 					if len(out) >= limit {
 						return out
 					}
-					if perFile >= 2 {
-						break
+				}
+			}
+			continue
+		}
+		const batchSize = 16
+		var batchHits [batchSize][]string
+		for start := 0; start < len(paths); start += batchSize {
+			end := min(len(paths), start+batchSize)
+			n := end - start
+			var wg sync.WaitGroup
+			jobs := make(chan int, n)
+			for i := 0; i < n; i++ {
+				batchHits[i] = nil
+				jobs <- i
+			}
+			close(jobs)
+			for range min(n, 8) {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for i := range jobs {
+						rel := paths[start+i]
+						b, err := os.ReadFile(filepath.Join(repoDir, filepath.FromSlash(rel)))
+						if err != nil {
+							continue
+						}
+						batchHits[i] = scanFileBytes(b, prefix(repo, rel), needle)
+					}
+				}()
+			}
+			wg.Wait()
+			for i := 0; i < n; i++ {
+				for _, hit := range batchHits[i] {
+					out = append(out, hit)
+					if len(out) >= limit {
+						return out
 					}
 				}
 			}

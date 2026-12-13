@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Taki7980/ai-workflow-v3/internal/procx"
@@ -58,14 +59,52 @@ func CoChanged(ctx context.Context, root string, reg Registry, changed []string,
 		}
 	}
 	out := []CoChange{}
-	for repo, files := range groups {
-		prefix := ""
-		if repo != "." {
-			prefix = repo + "/"
+	if len(groups) == 1 {
+		for repo, files := range groups {
+			prefix := ""
+			if repo != "." {
+				prefix = repo + "/"
+			}
+			for _, c := range coChangedRepo(ctx, filepath.Join(root, filepath.FromSlash(repo)), files) {
+				c.Path, c.With = prefix+c.Path, prefix+c.With
+				out = append(out, c)
+			}
 		}
-		for _, c := range coChangedRepo(ctx, filepath.Join(root, filepath.FromSlash(repo)), files) {
-			c.Path, c.With = prefix+c.Path, prefix+c.With
-			out = append(out, c)
+	} else if len(groups) > 1 {
+		type job struct {
+			repo  string
+			files []string
+		}
+		jobs := make([]job, 0, len(groups))
+		for repo, files := range groups {
+			jobs = append(jobs, job{repo: repo, files: files})
+		}
+		results := make([][]CoChange, len(jobs))
+		ch := make(chan int, len(jobs))
+		for i := range jobs {
+			ch <- i
+		}
+		close(ch)
+		var wg sync.WaitGroup
+		for range min(len(jobs), 4) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range ch {
+					results[i] = coChangedRepo(ctx, filepath.Join(root, filepath.FromSlash(jobs[i].repo)), jobs[i].files)
+				}
+			}()
+		}
+		wg.Wait()
+		for i, j := range jobs {
+			prefix := ""
+			if j.repo != "." {
+				prefix = j.repo + "/"
+			}
+			for _, c := range results[i] {
+				c.Path, c.With = prefix+c.Path, prefix+c.With
+				out = append(out, c)
+			}
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return ranksAbove(out[i], out[j]) })
@@ -75,6 +114,11 @@ func CoChanged(ctx context.Context, root string, reg Registry, changed []string,
 func coChangedRepo(ctx context.Context, dir string, changed []string) []CoChange {
 	if len(changed) > coChangeMaxFiles { // a sweep-sized change has no single coupling to hint at
 		return nil
+	}
+	if os.Getenv("GIT_DIR") == "" && os.Getenv("GIT_WORK_TREE") == "" {
+		if _, _, inGit := FindGitDir(dir); !inGit {
+			return nil
+		}
 	}
 	// The pathspec walks only commits touching a changed file; --full-diff
 	// still lists every file those commits changed.

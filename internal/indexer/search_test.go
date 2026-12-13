@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"fmt"
+	"reflect"
 	"testing"
 )
 
@@ -22,6 +23,41 @@ func TestSearchFavoursFilesMatchingSeveralTerms(t *testing.T) {
 	hits := Search("parse header token", map[string]Index{".": {Symbols: symbols}}, 1)
 	if len(hits) != 1 || hits[0].Path != "lexer.go" {
 		t.Fatalf("want lexer.go first, got %+v", hits)
+	}
+}
+
+func TestSearchTopKHeapMatchesFullSort(t *testing.T) {
+	symbols := make([]Symbol, 0, 500)
+	history := make(map[string]float64, 20)
+	for i := range 500 {
+		path := fmt.Sprintf("pkg/mod%02d/handler_%03d.go", i%17, i)
+		symbols = append(symbols, Symbol{
+			Name: fmt.Sprintf("processPaymentToken_%03d", i%31),
+			Kind: "function",
+			Path: path,
+			Line: (i % 40) + 1,
+		})
+		if i < 20 {
+			history[path] = float64(i%5+1) * 0.25
+		}
+	}
+	indexes := map[string]Index{
+		"repo": {
+			Symbols: symbols,
+			History: history,
+		},
+	}
+	const query = "payment token handler"
+	full := Search(query, indexes, 500)
+	if len(full) < 20 {
+		t.Fatalf("expected >= 20 hits to exercise heap top-k pruning, got %d", len(full))
+	}
+	for _, limit := range []int{6, 20} {
+		got := Search(query, indexes, limit)
+		want := full[:limit]
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("limit=%d: top-k heap mismatch:\ngot:  %+v\nwant: %+v", limit, got, want)
+		}
 	}
 }
 
@@ -46,6 +82,12 @@ func BenchmarkSearch100k(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			Search("refactor payment retry handler", indexes, 200)
+		}
+	})
+	b.Run("warm_hits", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			Search("handle sub0 file", indexes, 200)
 		}
 	})
 }

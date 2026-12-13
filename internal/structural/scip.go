@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Taki7980/ai-workflow-v3/internal/model"
 	"github.com/Taki7980/ai-workflow-v3/internal/workspace"
@@ -168,18 +169,27 @@ func confined(root, rel string) (string, bool) {
 	return abs, err == nil
 }
 
-func sourceLine(root, rel string, line int) string {
-	p, ok := confined(root, rel)
-	if !ok {
-		return ""
+func sourceLineCached(root, rel string, line int, cache map[string][]string) string {
+	lines, seen := cache[rel]
+	if !seen {
+		p, ok := confined(root, rel)
+		if !ok {
+			cache[rel] = []string{}
+			return ""
+		}
+		b, err := os.ReadFile(p)
+		if err != nil || len(b) == 0 {
+			cache[rel] = []string{}
+			return ""
+		}
+		s := string(b)
+		if strings.IndexByte(s, '\r') >= 0 {
+			s = strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+		}
+		lines = strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+		cache[rel] = lines
 	}
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return ""
-	}
-	s := strings.ReplaceAll(strings.ReplaceAll(string(b), "\r\n", "\n"), "\r", "\n")
-	lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
-	if line < 0 || line >= len(lines) || s == "" {
+	if line < 0 || line >= len(lines) {
 		return ""
 	}
 	return strings.TrimSpace(lines[line])
@@ -201,6 +211,7 @@ func ItemsFromScipPayload(repoRoot string, payload map[string]any, q Query) []mo
 	}
 	wantRefs := has(q.Patterns, "references_to")
 	out := []model.ContextItem{}
+	lineCache := map[string][]string{}
 	for _, d := range docs {
 		doc, ok := d.(map[string]any)
 		if !ok {
@@ -259,7 +270,7 @@ func ItemsFromScipPayload(repoRoot string, payload map[string]any, q Query) []mo
 			} else if changed[rel] {
 				score += 0.25
 			}
-			shown := sourceLine(repoRoot, rel, line)
+			shown := sourceLineCached(repoRoot, rel, line, lineCache)
 			if shown == "" {
 				shown = display
 			}
@@ -280,6 +291,16 @@ func ItemsFromScipPayload(repoRoot string, payload map[string]any, q Query) []mo
 	return out
 }
 
+type cachedScipJSON struct {
+	info    os.FileInfo
+	payload map[string]any
+}
+
+var scipJSONCache = struct {
+	sync.Mutex
+	m map[string]cachedScipJSON
+}{m: map[string]cachedScipJSON{}}
+
 // loadScip returns the repository root and parsed index.json when the SCIP
 // index is fresh. A package variable so tests can count loads.
 var loadScip = func(ctx context.Context, ws, rel string) (string, map[string]any, bool) {
@@ -291,7 +312,19 @@ var loadScip = func(ctx context.Context, ws, rel string) (string, map[string]any
 	if err != nil {
 		return "", nil, false
 	}
-	f, err := os.Open(filepath.Join(st.DataDir, "index.json"))
+	jsPath := filepath.Join(st.DataDir, "index.json")
+	fi, err := os.Stat(jsPath)
+	if err != nil {
+		return "", nil, false
+	}
+	os.SameFile(fi, fi)
+	scipJSONCache.Lock()
+	c, ok := scipJSONCache.m[jsPath]
+	scipJSONCache.Unlock()
+	if ok && os.SameFile(c.info, fi) && c.info.Size() == fi.Size() && c.info.ModTime().Equal(fi.ModTime()) {
+		return root, c.payload, true
+	}
+	f, err := os.Open(jsPath)
 	if err != nil {
 		return "", nil, false
 	}
@@ -304,6 +337,9 @@ var loadScip = func(ctx context.Context, ws, rel string) (string, map[string]any
 	if json.Unmarshal(b, &payload) != nil {
 		return "", nil, false
 	}
+	scipJSONCache.Lock()
+	scipJSONCache.m[jsPath] = cachedScipJSON{info: fi, payload: payload}
+	scipJSONCache.Unlock()
 	return root, payload, true
 }
 

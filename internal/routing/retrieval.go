@@ -72,20 +72,24 @@ func hasInteriorUpper(s string) bool {
 	return false
 }
 
+var structuralChecks = []struct {
+	name string
+	rx   *regexp.Regexp
+}{
+	{"impact", regexp.MustCompile(`(?i)\b(impact|blast\s+radius|what\s+breaks|affected)\b`)},
+	{"tests_for", regexp.MustCompile(`(?i)\b(tests?\s+(?:for|cover|covering)|which\s+tests?|test\s+coverage)\b`)},
+	{"references_to", regexp.MustCompile(`(?i)\b(references?\s+to|find\s+references?|usages?\s+of)\b`)},
+	{"callers_of", regexp.MustCompile(`(?i)\b(who\s+calls?|callers?|called\s+by|dependents?)\b`)},
+	{"callees_of", regexp.MustCompile(`(?i)\b(callees?|what\s+does\b.*\bcall|calls?\s+into|dependencies?|imports?\s+of)\b`)},
+	{"architecture", regexp.MustCompile(`(?i)\b(architecture|execution\s+flow|call\s+graph)\b`)},
+}
+
 // structuralRequirements returns the names of structural retrieval patterns
 // (e.g. "impact", "callers_of") whose trigger phrases appear in s.
 func structuralRequirements(s string) []string {
-	checks := []struct{ name, rx string }{
-		{"impact", `(?i)\b(impact|blast\s+radius|what\s+breaks|affected)\b`},
-		{"tests_for", `(?i)\b(tests?\s+(?:for|cover|covering)|which\s+tests?|test\s+coverage)\b`},
-		{"references_to", `(?i)\b(references?\s+to|find\s+references?|usages?\s+of)\b`},
-		{"callers_of", `(?i)\b(who\s+calls?|callers?|called\s+by|dependents?)\b`},
-		{"callees_of", `(?i)\b(callees?|what\s+does\b.*\bcall|calls?\s+into|dependencies?|imports?\s+of)\b`},
-		{"architecture", `(?i)\b(architecture|execution\s+flow|call\s+graph)\b`},
-	}
 	out := []string{}
-	for _, c := range checks {
-		if regexp.MustCompile(c.rx).FindStringIndex(s) != nil {
+	for _, c := range structuralChecks {
+		if c.rx.FindStringIndex(s) != nil {
 			out = append(out, c.name)
 		}
 	}

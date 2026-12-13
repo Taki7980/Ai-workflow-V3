@@ -128,12 +128,13 @@ func SearchLenient(root, query string, limit int, minConfidence float64, exclude
 	if err != nil {
 		return nil, 0, err
 	}
+	cache := newStaleCache(root)
 	texts, entries := []string{}, []Entry{}
 	for _, r := range recs {
 		if r.Confidence < minConfidence {
 			continue
 		}
-		stale := isStale(root, r)
+		stale := cache.isStale(r)
 		if excludeStale && stale {
 			continue
 		}
@@ -167,9 +168,10 @@ func List(root string) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	cache := newStaleCache(root)
 	out := make([]Entry, 0, len(recs))
 	for _, r := range recs {
-		out = append(out, Entry{Record: r, Stale: isStale(root, r)})
+		out = append(out, Entry{Record: r, Stale: cache.isStale(r)})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Stale != out[j].Stale {
@@ -188,9 +190,10 @@ func Prune(root string) (kept, pruned int, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
+	cache := newStaleCache(root)
 	fresh := []Record{}
 	for _, r := range recs {
-		if !isStale(root, r) {
+		if !cache.isStale(r) {
 			fresh = append(fresh, r)
 		}
 	}
@@ -345,25 +348,47 @@ func normalize(r Record) Record {
 	return r
 }
 
-// isStale mirrors V2 memory._stale: any referenced file without a hash, outside
-// the root, missing, unreadable, or changed makes the record stale.
-func isStale(root string, r Record) bool {
+type shaEntry struct {
+	sum string
+	ok  bool
+}
+
+type staleCache struct {
+	root   string
+	hashes map[string]shaEntry
+}
+
+func newStaleCache(root string) *staleCache {
+	return &staleCache{root: root, hashes: make(map[string]shaEntry)}
+}
+
+func (c *staleCache) isStale(r Record) bool {
 	for _, rel := range r.Files {
 		if _, ok := r.SourceHashes[rel]; !ok {
 			return true
 		}
 	}
 	for rel, want := range r.SourceHashes {
-		_, abs, err := workspace.Within(root, rel)
-		if err != nil {
-			return true
+		ent, seen := c.hashes[rel]
+		if !seen {
+			if _, abs, err := workspace.Within(c.root, rel); err == nil {
+				if got, err := fileSHA(abs); err == nil {
+					ent = shaEntry{sum: got, ok: true}
+				}
+			}
+			c.hashes[rel] = ent
 		}
-		got, err := fileSHA(abs)
-		if err != nil || got != want {
+		if !ent.ok || ent.sum != want {
 			return true
 		}
 	}
 	return false
+}
+
+// isStale mirrors V2 memory._stale: any referenced file without a hash, outside
+// the root, missing, unreadable, or changed makes the record stale.
+func isStale(root string, r Record) bool {
+	return newStaleCache(root).isStale(r)
 }
 
 func fileSHA(path string) (string, error) {

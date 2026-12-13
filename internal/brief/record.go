@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Taki7980/ai-workflow-v3/internal/config"
+	"github.com/Taki7980/ai-workflow-v3/internal/indexer"
 	"github.com/Taki7980/ai-workflow-v3/internal/journal"
 	"github.com/Taki7980/ai-workflow-v3/internal/model"
 	"github.com/Taki7980/ai-workflow-v3/internal/structural"
@@ -54,8 +55,13 @@ func CurrentWorkspaceFingerprint(ctx context.Context, root string, changed []str
 	if err != nil {
 		return ""
 	}
-	_, indexFiles, _, _ := loadIndexes(root, reg)
-	return workspace.Fingerprint(ctx, root, indexFiles, changed).Fingerprint
+	_, indexes, _ := loadIndexes(root, reg)
+	var indexDigestPtr *string
+	if len(indexes) > 0 {
+		d := indexer.IndexStateDigest(indexes)
+		indexDigestPtr = &d
+	}
+	return workspace.FingerprintWithIndexDigest(ctx, root, indexDigestPtr, changed).Fingerprint
 }
 
 func asMap(v any) map[string]any {
@@ -105,14 +111,13 @@ func countBySource(items []model.ContextItem) map[string]int {
 
 // record writes the trace and run journal for p and stores their paths in it.
 // Failures degrade to empty paths: telemetry never blocks a brief.
-func record(ctx context.Context, root, task string, cfg config.Config, p *Packet, candidates, selected []model.ContextItem,
+func record(ctx context.Context, root, task string, cfg config.Config, reg workspace.Registry, p *Packet, candidates, selected []model.ContextItem,
 	included []workspace.Repository, latency map[string]float64, stale int) {
 	runID := newRunID()
 	rels := make([]string, 0, len(included))
 	for _, r := range included {
 		rels = append(rels, r.RelativePath)
 	}
-	reg, _ := workspace.Load(root)
 	repoSummary := workspace.Summarize(root, reg.Repositories)
 	graphFP := GraphFingerprint(root, rels)
 	policy := map[string]any{"config_digest": config.Digest(root), "retrieval_policy_version": strconv.Itoa(cfg.Version)}

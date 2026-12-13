@@ -11,14 +11,18 @@ type symbolParser interface {
 	Parse(source []byte, relativePath, sha256 string) ([]Symbol, error)
 }
 
+var defaultParsers = func() []symbolParser {
+	parsers := []symbolParser{goASTSymbolParser{}}
+	parsers = append(parsers, treeSitterParsers()...)
+	parsers = append(parsers, regexSymbolParser{})
+	return parsers
+}()
+
 // parseSymbols extracts symbols from source using the Go AST, tree-sitter,
 // and regex parsers in priority order, returning the results from the first
 // parser that supports the file's extension.
 func parseSymbols(source []byte, relativePath, digest string) ([]Symbol, string) {
-	parsers := []symbolParser{goASTSymbolParser{}}
-	parsers = append(parsers, treeSitterParsers()...)
-	parsers = append(parsers, regexSymbolParser{})
-	return parseWithParsers(source, relativePath, digest, parsers)
+	return parseWithParsers(source, relativePath, digest, defaultParsers)
 }
 
 // parseWithParsers tries each parser in order and returns the symbols and

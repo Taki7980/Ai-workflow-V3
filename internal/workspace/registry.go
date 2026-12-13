@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Taki7980/ai-workflow-v3/internal/filelock"
@@ -107,7 +108,7 @@ func Discover(ctx context.Context, root string, maxDepth int, autoInclude bool) 
 	if err != nil {
 		return nil, err
 	}
-	var found []Repository
+	var repoPaths []string
 	err = filepath.WalkDir(abs, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if errors.Is(walkErr, os.ErrPermission) {
@@ -135,12 +136,32 @@ func Discover(ctx context.Context, root string, maxDepth int, autoInclude bool) 
 		if !ok {
 			return nil
 		}
-		repo := metadata(ctx, path, abs, autoInclude)
-		found = append(found, repo)
+		repoPaths = append(repoPaths, path)
 		return nil // V2 discovers nested Git roots too.
 	})
 	if err != nil {
 		return nil, err
+	}
+	found := make([]Repository, len(repoPaths))
+	if len(repoPaths) == 1 {
+		found[0] = metadata(ctx, repoPaths[0], abs, autoInclude)
+	} else if len(repoPaths) > 1 {
+		jobs := make(chan int, len(repoPaths))
+		for i := range repoPaths {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for range min(len(repoPaths), 4) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					found[i] = metadata(ctx, repoPaths[i], abs, autoInclude)
+				}
+			}()
+		}
+		wg.Wait()
 	}
 	sort.Slice(found, func(i, j int) bool {
 		li, lj := strings.ToLower(found[i].RelativePath), strings.ToLower(found[j].RelativePath)
@@ -195,10 +216,14 @@ func metadata(ctx context.Context, repoRoot, controlRoot string, include bool) R
 	if rel == "" {
 		rel = "."
 	}
-	gitDirRaw, _ := gitText(ctx, repoRoot, "rev-parse", "--absolute-git-dir")
-	remoteRaw, _ := gitText(ctx, repoRoot, "config", "--get", "remote.origin.url")
-	headRefRaw, _ := gitText(ctx, repoRoot, "symbolic-ref", "--quiet", "HEAD")
-	headSHARaw, _ := gitText(ctx, repoRoot, "rev-parse", "--verify", "HEAD")
+	var gitDirRaw, remoteRaw, headRefRaw, headSHARaw string
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() { defer wg.Done(); gitDirRaw, _ = gitText(ctx, repoRoot, "rev-parse", "--absolute-git-dir") }()
+	go func() { defer wg.Done(); remoteRaw, _ = gitText(ctx, repoRoot, "config", "--get", "remote.origin.url") }()
+	go func() { defer wg.Done(); headRefRaw, _ = gitText(ctx, repoRoot, "symbolic-ref", "--quiet", "HEAD") }()
+	go func() { defer wg.Done(); headSHARaw, _ = gitText(ctx, repoRoot, "rev-parse", "--verify", "HEAD") }()
+	wg.Wait()
 	remote := RemoteIdentity(remoteRaw)
 	gitDir := relativePtr(gitDirRaw, controlRoot)
 	remotePtr := nonEmptyPtr(remote)

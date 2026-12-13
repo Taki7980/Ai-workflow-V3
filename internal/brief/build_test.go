@@ -343,3 +343,141 @@ func TestBriefKeepsOneIndexHitPerFile(t *testing.T) {
 		t.Fatalf("pay.go index items = %d, want 1: %+v", n, p.Context)
 	}
 }
+
+func TestBriefMultiRepoRoutingDoesNotLeakSkippedRepoIndex(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	root := t.TempDir()
+	for _, sub := range []string{"api", "web"} {
+		dir := filepath.Join(root, sub)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("git", "init", "-q")
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git init %s: %v %s", sub, err, out)
+		}
+	}
+	writeFile := func(rel, body string) {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("api/pay.go", payGo)
+	writeFile("web/app.ts", "export function RetryPayment() { return true }\n")
+	reindex(t, root)
+
+	p, err := Build(context.Background(), root, "fix RetryPayment", Options{ChangedFiles: []string{"api/pay.go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Retrieval.RepositoryRouting == nil || len(p.Retrieval.RepositoryRouting.Skipped) != 1 {
+		t.Fatalf("expected web repo to be skipped by routing: %+v", p.Retrieval.RepositoryRouting)
+	}
+	for _, it := range p.Candidates {
+		if repo, _ := it.Metadata["repository"].(string); repo == "web" {
+			t.Fatalf("skipped repository leaked into candidates: %+v", it)
+		}
+	}
+
+	// Missing index in a skipped repo must not produce an index-unavailable fallback.
+	reg, _ := workspace.Load(root)
+	for _, r := range reg.Repositories {
+		if r.RelativePath == "web" {
+			if err := os.Remove(indexer.Path(root, r)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	p2, err := Build(context.Background(), root, "fix RetryPayment", Options{ChangedFiles: []string{"api/pay.go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fb := range p2.Retrieval.Fallbacks {
+		if strings.Contains(fb, "index unavailable: web") {
+			t.Fatalf("skipped repo reported missing index: %q", p2.Retrieval.Fallbacks)
+		}
+	}
+}
+
+func TestBriefNamedZeroSymbolCodeFileIncludedWhenFresh(t *testing.T) {
+	const constants = "package pay\n\nconst MaxRetries = 5\n"
+	root := newWorkspace(t, map[string]string{
+		"pay.go":       payGo,
+		"constants.go": constants,
+	})
+	p, err := Build(context.Background(), root, "check constants.go limit", Options{ChangedFiles: []string{"x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, it := range p.Context {
+		if it.Source == "lightweight_index" && it.Metadata["path"] == "constants.go" && strings.Contains(it.Text, "MaxRetries = 5") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("fresh named zero-symbol code file missing from context: %+v", p.Context)
+	}
+
+	// Mutating the file without reindexing must prevent serving stale contents.
+	if err := os.WriteFile(filepath.Join(root, "constants.go"), []byte(constants+"const StaleEdit = true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p2, err := Build(context.Background(), root, "check constants.go limit", Options{ChangedFiles: []string{"x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range p2.Context {
+		if it.Source == "lightweight_index" && it.Metadata["path"] == "constants.go" {
+			t.Fatalf("stale named code file was served: %+v", it)
+		}
+	}
+}
+
+func BenchmarkBriefBuild(b *testing.B) {
+	files := make(map[string]string, 200)
+	files["pay.go"] = payGo
+	for i := 1; i < 200; i++ {
+		files[fmt.Sprintf("pkg/svc%d/file_%03d.go", i%10, i)] = fmt.Sprintf("package svc%d\nfunc Worker%03d() int { return %d }\n", i%10, i, i)
+	}
+	root := b.TempDir()
+	for rel, text := range files {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if _, err := exec.LookPath("git"); err == nil {
+		cmd := exec.Command("git", "init", "-q")
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			b.Fatalf("git init: %v %s", err, out)
+		}
+	}
+	ctx := context.Background()
+	repos, err := workspace.Discover(ctx, root, 8, true)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := workspace.Save(root, repos); err != nil {
+		b.Fatal(err)
+	}
+	reg := workspace.Registry{Version: workspace.RegistryVersion, ReviewRequired: true, Repositories: repos}
+	if _, err := indexer.BuildWorkspaceWithMode(ctx, root, reg, indexer.BuildFull); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := Build(ctx, root, "fix RetryPayment backoff", Options{ReadOnly: true, ChangedFiles: []string{"pay.go"}}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

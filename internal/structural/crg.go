@@ -335,13 +335,20 @@ func rewritePaths(root string, payload map[string]any) {
 			delete(payload, "target")
 		}
 	}
+	var prefixREs []*regexp.Regexp
 	for _, k := range []string{"target", "summary", "confidence"} {
 		s, ok := payload[k].(string)
 		if !ok {
 			continue
 		}
-		for prefix := range prefixes {
-			s = regexp.MustCompile(`(?i)`+regexp.QuoteMeta(prefix+"/")).ReplaceAllString(s, "")
+		if prefixREs == nil {
+			prefixREs = make([]*regexp.Regexp, 0, len(prefixes))
+			for prefix := range prefixes {
+				prefixREs = append(prefixREs, regexp.MustCompile(`(?i)`+regexp.QuoteMeta(prefix+"/")))
+			}
+		}
+		for _, re := range prefixREs {
+			s = re.ReplaceAllString(s, "")
 		}
 		if absolutePath.MatchString(s) {
 			delete(payload, k)

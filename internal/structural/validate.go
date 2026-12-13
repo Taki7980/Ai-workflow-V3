@@ -67,36 +67,69 @@ func rowNames(row map[string]any) map[string]bool {
 	return names
 }
 
+type fileTextEntry struct {
+	text string
+	ok   bool
+}
+
 // sourceConfirms reports whether the row's file (inside root, regular, not a
 // symlink, at most 2 MB) contains one of the row's names.
-func sourceConfirms(root string, row map[string]any) bool {
+func sourceConfirms(root string, row map[string]any, cache map[string]fileTextEntry) bool {
 	rel := rowPath(row)
 	if rel == "" {
 		return false
 	}
-	var p string
-	if filepath.IsAbs(filepath.FromSlash(rel)) {
-		_, abs, err := workspace.Within(root, filepath.FromSlash(rel))
+	var text string
+	if cache != nil {
+		if ent, seen := cache[rel]; seen {
+			if !ent.ok {
+				return false
+			}
+			text = ent.text
+			goto checkNames
+		}
+	}
+	{
+		var p string
+		if filepath.IsAbs(filepath.FromSlash(rel)) {
+			_, abs, err := workspace.Within(root, filepath.FromSlash(rel))
+			if err != nil {
+				if cache != nil {
+					cache[rel] = fileTextEntry{}
+				}
+				return false
+			}
+			p = abs
+		} else {
+			abs, ok := confined(root, rel)
+			if !ok {
+				if cache != nil {
+					cache[rel] = fileTextEntry{}
+				}
+				return false
+			}
+			p = abs
+		}
+		info, err := os.Lstat(p)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > maxConfirmBytes {
+			if cache != nil {
+				cache[rel] = fileTextEntry{}
+			}
+			return false
+		}
+		b, err := os.ReadFile(p)
 		if err != nil {
+			if cache != nil {
+				cache[rel] = fileTextEntry{}
+			}
 			return false
 		}
-		p = abs
-	} else {
-		abs, ok := confined(root, rel)
-		if !ok {
-			return false
+		text = string(b)
+		if cache != nil {
+			cache[rel] = fileTextEntry{text: text, ok: true}
 		}
-		p = abs
 	}
-	info, err := os.Lstat(p)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxConfirmBytes {
-		return false
-	}
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return false
-	}
-	text := string(b)
+checkNames:
 	for n := range rowNames(row) {
 		if len(n) >= 2 && strings.Contains(text, n) {
 			return true
@@ -155,7 +188,11 @@ func Validate(ctx context.Context, ws, rel string, items []model.ContextItem, q 
 		scipLoaded  bool
 		scipRoot    string
 		scipPayload map[string]any
+		fileTexts   map[string]fileTextEntry
 	)
+	if rootErr == nil {
+		fileTexts = make(map[string]fileTextEntry)
+	}
 	out := make([]model.ContextItem, 0, len(items))
 	for _, it := range items {
 		if it.Source != "code_review_graph" {
@@ -195,7 +232,7 @@ func Validate(ctx context.Context, ws, rel string, items []model.ContextItem, q 
 		}
 		src, sc, both := 0, 0, 0
 		for _, row := range rs {
-			s := rootErr == nil && sourceConfirms(root, row)
+			s := rootErr == nil && sourceConfirms(root, row, fileTexts)
 			c := scipConfirms(row, paths, names)
 			src, sc = src+b2i(s), sc+b2i(c)
 			both += b2i(s && c)

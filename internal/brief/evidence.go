@@ -5,6 +5,7 @@ package brief
 import (
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/Taki7980/ai-workflow-v3/internal/model"
 	"github.com/Taki7980/ai-workflow-v3/internal/retrieval"
@@ -34,7 +35,16 @@ func round4(x float64) float64 {
 	return v
 }
 
-func squash(s string) string { return strings.Join(strings.Fields(strings.ToLower(s)), "") }
+func squash(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.ToLower(s) {
+		if !unicode.IsSpace(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
 
 // EvaluateSufficiency ports V2 evaluate_sufficiency.
 func EvaluateSufficiency(query string, items []model.ContextItem, structuralRequired bool, patterns []string, threshold float64) Sufficiency {
@@ -51,12 +61,14 @@ func EvaluateSufficiency(query string, items []model.ContextItem, structuralRequ
 	nq := squash(query)
 	for _, it := range items {
 		sources[it.Source] = true
-		for _, t := range retrieval.Tokenize(it.Text) {
-			if q[t] {
-				matched[t] = true
+		if len(matched) < len(q) {
+			for _, t := range retrieval.Tokenize(it.Text) {
+				if q[t] {
+					matched[t] = true
+				}
 			}
 		}
-		if nq != "" && strings.Contains(squash(it.Text), nq) {
+		if !exact && nq != "" && strings.Contains(squash(it.Text), nq) {
 			exact = true
 		}
 		if valid, _ := it.Metadata["structural_valid"].(bool); valid {

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Taki7980/ai-workflow-v3/internal/config"
@@ -38,16 +39,44 @@ const pluginWalkDepth = 6
 // Detect resolves provider availability, honoring config modes ("on", "off",
 // "auto") and the AI_WORKFLOW_SUPERPOWERS environment override.
 func Detect(root string, cfg config.Config, reg workspace.Registry) Status {
-	return Status{
-		Superpowers:     modeOr(cfg.Execution.Superpowers.Mode, func() bool { return hasSuperpowers(root) }),
-		CodeReviewGraph: modeOr(cfg.Context.CRG.Mode, func() bool { return hasCRG(root, reg) }),
-		RTK:             found("rtk"),
-		SCIP:            modeOr(cfg.Context.SCIP.Mode, func() bool { return hasSCIP(root, reg) }),
-		Ripgrep:         found("rg"),
+	return DetectWithContext(context.Background(), root, cfg, reg)
+}
+
+// DetectWithContext resolves provider availability concurrently, propagating
+// ctx (and any attached workspace/structural caches) to readiness checks.
+func DetectWithContext(ctx context.Context, root string, cfg config.Config, reg workspace.Registry) Status {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	st := Status{
 		// V2 semantic_ready: an active provider ID (builtin-local by default) or an opted-in command.
 		Semantic: cfg.Context.Semantic.SemanticProviderID() != "" ||
 			(cfg.Context.Semantic.HasCommand() && provider.UnsafeRepoCommandsEnabled()),
 	}
+	var wg sync.WaitGroup
+	wg.Add(5)
+	go func() {
+		defer wg.Done()
+		st.Superpowers = modeOr(cfg.Execution.Superpowers.Mode, func() bool { return hasSuperpowers(root) })
+	}()
+	go func() {
+		defer wg.Done()
+		st.CodeReviewGraph = modeOr(cfg.Context.CRG.Mode, func() bool { return hasCRG(ctx, root, reg) })
+	}()
+	go func() {
+		defer wg.Done()
+		st.SCIP = modeOr(cfg.Context.SCIP.Mode, func() bool { return hasSCIP(ctx, root, reg) })
+	}()
+	go func() {
+		defer wg.Done()
+		st.RTK = found("rtk")
+	}()
+	go func() {
+		defer wg.Done()
+		st.Ripgrep = found("rg")
+	}()
+	wg.Wait()
+	return st
 }
 
 // modeOr returns true for "on", false for "off", and detect() otherwise.
@@ -121,6 +150,9 @@ func containsSuperpowers(base string) bool {
 			hit = true
 			return fs.SkipAll
 		}
+		if d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules") {
+			return fs.SkipDir
+		}
 		if d.IsDir() && strings.Count(filepath.ToSlash(rel), "/")+1 >= pluginWalkDepth {
 			return fs.SkipDir
 		}
@@ -131,17 +163,17 @@ func containsSuperpowers(base string) bool {
 
 // hasCRG reports whether the code-review-graph CLI is installed and at least
 // one included repository has a graph whose manifest matches its current state.
-func hasCRG(root string, reg workspace.Registry) bool {
-	return found("code-review-graph") && anyReady(root, reg, structural.GraphStatus)
+func hasCRG(ctx context.Context, root string, reg workspace.Registry) bool {
+	return found("code-review-graph") && anyReady(ctx, root, reg, structural.GraphStatus)
 }
 
 // hasSCIP reports whether any included repository has a fresh SCIP index.
-func hasSCIP(root string, reg workspace.Registry) bool {
-	return anyReady(root, reg, structural.ScipStatus)
+func hasSCIP(ctx context.Context, root string, reg workspace.Registry) bool {
+	return anyReady(ctx, root, reg, structural.ScipStatus)
 }
 
-func anyReady(root string, reg workspace.Registry, status func(context.Context, string, string) structural.Status) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func anyReady(parent context.Context, root string, reg workspace.Registry, status func(context.Context, string, string) structural.Status) bool {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	for _, repo := range reg.Repositories {
 		if repo.Included && status(ctx, root, repo.RelativePath).Ready {
