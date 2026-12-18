@@ -143,3 +143,11 @@ func TestVerifyRequiresChecksAndHandoff(t *testing.T) {
 		t.Fatalf("got %+v", r)
 	}
 }
+
+func TestFailureOutputKeepsMiddleDiagnostic(t *testing.T) {
+	text := strings.Repeat("setup\n", 90) + "error: invalid field\nexpected payment ID\n" + strings.Repeat("cleanup\n", 100)
+	got := failureOutput(text)
+	if !strings.Contains(got, "error: invalid field\nexpected payment ID") || len([]rune(got)) > 10000 || strings.Count(got, "\n") > 60 {
+		t.Fatalf("lost diagnostic or exceeded budget: %q", got)
+	}
+}

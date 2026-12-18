@@ -243,9 +243,13 @@ func TestBriefAnswerAbstains(t *testing.T) {
 
 func TestBriefWriteHandoff(t *testing.T) {
 	root := newWorkspace(t, map[string]string{"pay.go": payGo})
-	p, err := Build(context.Background(), root, "refactor payment retry architecture", Options{WriteHandoff: true})
+	p, err := Build(context.Background(), root, "refactor payment retry architecture", Options{WriteHandoff: true, ChangedFiles: []string{"pay.go"}})
 	if err != nil {
 		t.Fatal(err)
+	}
+	data, err := os.ReadFile(handoff.Path(root))
+	if err != nil || !strings.Contains(string(data), "detected at routing: pay.go") || !strings.Contains(string(data), "evidence="+p.Retrieval.EvidenceState) || !strings.Contains(string(data), LastBriefPath) {
+		t.Fatalf("missing routing state: %v %s", err, data)
 	}
 	if p.HandoffWritten != handoff.RelativePath {
 		t.Fatalf("handoff_written %q", p.HandoffWritten)

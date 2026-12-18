@@ -99,6 +99,9 @@ func runOne(parent context.Context, root, raw string) CheckResult {
 	case r.StdoutExceeded:
 		return CheckResult{raw, 125, "output exceeded 32 MiB; check stopped\n" + Compress(string(r.Stdout), 60, 10000)}
 	}
+	if r.ExitCode != 0 {
+		return CheckResult{raw, r.ExitCode, failureOutput(string(r.Stdout))}
+	}
 	return CheckResult{raw, r.ExitCode, Compress(string(r.Stdout), 60, 10000)}
 }
 

@@ -78,6 +78,30 @@ func countLines(s string) int {
 
 // Render returns the V2 handoff template for a routed task.
 func Render(d model.RouteDecision, provider string, sources []string, goal string) string {
+	return RenderBrief(d, provider, sources, goal, nil, "", "")
+}
+
+// RenderBrief keeps routing state and a reference to the evidence without copying snippets.
+func RenderBrief(d model.RouteDecision, provider string, sources []string, goal string, changed []string, state, briefPath string) string {
+	oneLine := func(s string) string {
+		return strings.Join(strings.Split(normalizeNewlines(strings.TrimSpace(s)), "\n"), " ")
+	}
+	files := "none"
+	checks := "define focused checks before build"
+	next := "inspect bounded context and finalize exact edit sites"
+	if state != "" {
+		files = "none detected"
+		if len(changed) > 0 {
+			files = "detected at routing: " + strings.Join(changed[:min(len(changed), 5)], ", ")
+			if len(changed) > 5 {
+				files += fmt.Sprintf(" (+%d more)", len(changed)-5)
+			}
+		}
+		checks = "unverified at routing"
+		if state == "requires_exploration" {
+			next = "inspect current sources before editing and reassess evidence"
+		}
+	}
 	seen := map[string]bool{}
 	uniq := []string{}
 	for _, s := range sources {
@@ -90,18 +114,21 @@ func Render(d model.RouteDecision, provider string, sources []string, goal strin
 	if joined == "" {
 		joined = "none"
 	}
+	if state != "" {
+		joined += "; evidence=" + state + "; confirm task matches " + briefPath
+	}
 	return strings.Join([]string{
 		"# Handoff",
 		fmt.Sprintf("- **Lane / risk**: %s / %s", d.Lane, d.Risk),
-		fmt.Sprintf("- **Goal / state**: %s / routed", strings.TrimSpace(goal)),
+		fmt.Sprintf("- **Goal / state**: %s / routed", oneLine(goal)),
 		"- **Exact paths+symbols**: none yet",
-		"- **Context sources**: " + joined,
-		"- **Ordered edits**: execution provider = " + provider,
+		"- **Context sources**: " + oneLine(joined),
+		"- **Ordered edits**: execution provider = " + oneLine(provider),
 		"- **Invariants**: preserve existing contracts unless task explicitly changes them",
-		"- **Changed files**: none",
-		"- **Checks**: define focused checks before build",
+		"- **Changed files**: " + oneLine(files),
+		"- **Checks**: " + checks,
 		"- **Blockers**: none",
-		"- **Exact next step**: inspect bounded context and finalize exact edit sites",
+		"- **Exact next step**: " + next,
 		"",
 	}, "\n")
 }

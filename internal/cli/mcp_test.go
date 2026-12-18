@@ -77,3 +77,22 @@ func TestMCPProtocolAndTools(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPFreshCompactMemory(t *testing.T) {
+	r := mcpSession(t, t.TempDir(),
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_add","arguments":{"type":"verified-fix","keywords":"retry","summary":"obsolete retry","files":["missing.go"]}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_add","arguments":{"type":"verified-fix","keywords":"retry","summary":"current  retry"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_search","arguments":{"query":"retry"}}}`,
+	)
+	for _, id := range []string{"1", "2"} {
+		if _, failed := toolResult(t, r[id]); failed {
+			t.Fatal("memory_add failed", id)
+		}
+	}
+	text, failed := toolResult(t, r["3"])
+	var pretty bytes.Buffer
+	if failed || json.Indent(&pretty, []byte(text), "", "  ") != nil || strings.Contains(text, "\n") || strings.Contains(text, "obsolete") || !strings.Contains(text, "current  retry") {
+		t.Fatalf("unexpected result %q", text)
+	}
+	t.Logf("memory response bytes: indented=%d compact=%d", pretty.Len(), len(text))
+}

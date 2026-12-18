@@ -162,3 +162,44 @@ func TestEvaluateSelectiveStructuralConflict(t *testing.T) {
 		t.Fatalf("candidate must not conflict: %+v", got)
 	}
 }
+
+func TestHistoricalContextCannotEstablishSufficiency(t *testing.T) {
+	stale := item("targeted_source", "payment retry")
+	stale.Stale = true
+	history := []model.ContextItem{stale, item("durable_memory", "payment retry")}
+	if got := currentSufficiency("payment retry", history, false, nil, 0.72); got != (Sufficiency{}) {
+		t.Fatalf("history alone: %+v", got)
+	}
+	current := []model.ContextItem{item("lightweight_index", "payment")}
+	score := func(items []model.ContextItem) Sufficiency {
+		return currentSufficiency("payment retry", items, false, nil, 0.72)
+	}
+	if score(append(current, history...)) != score(current) {
+		t.Fatal("historical context inflated current evidence")
+	}
+}
+
+func TestOversizeMemoryLeavesRoomForRelevantEvidence(t *testing.T) {
+	source := item("targeted_source", "payment retry")
+	short := item("durable_memory", "retry test")
+	items := []model.ContextItem{item("durable_memory", strings.Repeat("retry ", 500)), source, short}
+	got := capBySource(items, 1000, map[string]float64{"hot_cache": 0.1}, 1, nil, false)
+	if !reflect.DeepEqual(got, []model.ContextItem{source, short}) {
+		t.Fatal("oversize memory displaced source or smaller lesson")
+	}
+}
+
+func TestExplicitSymbolRequiresFreshLocalEvidence(t *testing.T) {
+	source := item("lightweight_index", "payment RetryPaymentLater")
+	stale := item("targeted_source", "payment RetryPayment")
+	stale.Stale = true
+	items := []model.ContextItem{source, stale, item("durable_memory", "RetryPayment"), item("external:test", "RetryPayment")}
+	score := func() bool { return anchoredSufficiency("payment", "RetryPayment", items, false, nil, 0.72).Sufficient }
+	if score() {
+		t.Fatal("partial name, stale data or echo accepted")
+	}
+	items = append(items, item("targeted_source", "func RetryPayment()"))
+	if !score() {
+		t.Fatal("exact local evidence rejected")
+	}
+}

@@ -189,3 +189,20 @@ func TestConcurrentProcessesKeepAllRecords(t *testing.T) {
 		t.Fatalf("records = %d err=%v (lost concurrent writes)", len(got), err)
 	}
 }
+
+func TestSearchDeduplicatesLessonsBeforeLimit(t *testing.T) {
+	root := t.TempDir()
+	for i, evidence := range []string{"test A", "test A", "test B"} {
+		if _, err := Add(root, "verified-fix", "retry", "retry backoff", evidence, nil, []float64{0.8, 1, 0.5}[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := Search(root, "retry", 2, 0, false)
+	if err != nil || len(got) != 2 || got[0].Confidence != 1 || got[1].Evidence != "test B" {
+		t.Fatalf("search = %+v, err = %v", got, err)
+	}
+	all, err := List(root)
+	if err != nil || len(all) != 3 {
+		t.Fatalf("history count = %d, err = %v", len(all), err)
+	}
+}

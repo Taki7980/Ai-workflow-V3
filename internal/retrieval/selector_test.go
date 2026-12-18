@@ -152,3 +152,15 @@ func TestSelectMMR_RejectsInvalidOptionsAndCandidates(t *testing.T) {
 		})
 	}
 }
+
+func TestShortlistReservesMandatoryBudget(t *testing.T) {
+	items := []Candidate[string]{
+		{Key: "source", Text: "source", Required: true, EstimatedTokens: 70, Relevance: 1},
+		{Key: "oversize", Text: "large note", EstimatedTokens: 31, Relevance: 1},
+		{Key: "test", Text: "regression test", EstimatedTokens: 30, Relevance: 0.8},
+	}
+	got, err := SelectMMR(items, SelectorOptions{MaxCandidates: 2, MaxTokens: 100, MandatoryRequired: true, Lambda: 0.7})
+	if err != nil || got.UsedTokens != 100 || !reflect.DeepEqual(keysOf(got.Items), []string{"source", "test"}) {
+		t.Fatalf("selection = %+v, err = %v", got, err)
+	}
+}

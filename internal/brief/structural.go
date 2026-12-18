@@ -147,7 +147,7 @@ func expandStructural(ctx context.Context, g *gathered, root, task string, opt O
 			g.note("%s failed: deadline", s.label)
 			break
 		}
-		if EvaluateSufficiency(task, g.items, true, plan.StructuralPatterns, threshold).StructuralComplete {
+		if currentSufficiency(task, g.items, true, plan.StructuralPatterns, threshold).StructuralComplete {
 			break
 		}
 		if !s.relevant {

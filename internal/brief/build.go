@@ -309,7 +309,7 @@ func Build(ctx context.Context, root, task string, opt Options) (Packet, error) 
 	skipped, providerErrors := map[string]string{}, map[string]string{}
 	// V2 early sufficiency gate: specialist providers run only when the base
 	// evidence (index, targeted source, memory) is insufficient.
-	base := EvaluateSufficiency(task, g.items, plan.UseStructural, plan.StructuralPatterns, cfg.Context.Sufficiency.Threshold)
+	base := anchoredSufficiency(task, opt.Symbol, g.items, plan.UseStructural, plan.StructuralPatterns, cfg.Context.Sufficiency.Threshold)
 	if _, _, _, noEarlyStop := cfg.Context.Experiments.Policy(); noEarlyStop {
 		base.Sufficient = false
 	}
@@ -329,12 +329,12 @@ func Build(ctx context.Context, root, task string, opt Options) (Packet, error) 
 	}
 
 	threshold := cfg.Context.Sufficiency.Threshold
-	pre := EvaluateSufficiency(task, g.items, plan.UseStructural, plan.StructuralPatterns, threshold)
+	pre := anchoredSufficiency(task, opt.Symbol, g.items, plan.UseStructural, plan.StructuralPatterns, threshold)
 	structuralRan := false
 	if plan.UseStructural && !pre.StructuralComplete {
 		t = time.Now()
 		structuralRan = expandStructural(ctx, g, root, task, opt, plan, included, changed, cfg, threshold, skipped, providerErrors)
-		pre = EvaluateSufficiency(task, g.items, plan.UseStructural, plan.StructuralPatterns, threshold)
+		pre = anchoredSufficiency(task, opt.Symbol, g.items, plan.UseStructural, plan.StructuralPatterns, threshold)
 		stage("structural", t)
 	}
 	budget := laneBudget(cfg, decision.Lane)
@@ -361,7 +361,7 @@ func Build(ctx context.Context, root, task string, opt Options) (Packet, error) 
 		}
 		selected[i].Evidence = model.NewEvidence(selected[i], id)
 	}
-	final := EvaluateSufficiency(task, selected, plan.UseStructural, plan.StructuralPatterns, threshold)
+	final := anchoredSufficiency(task, opt.Symbol, selected, plan.UseStructural, plan.StructuralPatterns, threshold)
 	sel := cfg.Context.SelectiveRetrieval
 	selective := EvaluateSelective(selected, final, expected, sel.MinimumCoverage)
 	state := EvidenceState(decision.Lane, final.Sufficient && (selective.Accept || !sel.Enabled))
@@ -451,7 +451,7 @@ func Build(ctx context.Context, root, task string, opt Options) (Packet, error) 
 		for _, it := range selected {
 			sources = append(sources, it.Source)
 		}
-		text := handoff.Render(decision, provider, sources, task)
+		text := handoff.RenderBrief(decision, provider, sources, task, changed, state, LastBriefPath)
 		if err := storage.WriteFileAtomic(handoff.Path(root), []byte(text)); err != nil {
 			return Packet{}, err
 		}
@@ -488,7 +488,8 @@ func capBySource(items []model.ContextItem, hardTokens int, shares map[string]fl
 		}
 		limit := max(40, int(float64(hardTokens)*share))
 		cost := estimateTokens(it.Text)
-		if (used[key]+cost > limit && used[key] > 0) || (maxItems > 0 && count[key] >= maxItems) {
+		// A large historical note must not crowd out current source evidence.
+		if (used[key]+cost > limit && (used[key] > 0 || it.Source == "durable_memory")) || (maxItems > 0 && count[key] >= maxItems) {
 			continue
 		}
 		used[key] += cost

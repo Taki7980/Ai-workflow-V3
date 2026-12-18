@@ -156,6 +156,20 @@ func SearchLenient(root, query string, limit int, minConfidence float64, exclude
 		}
 		return out[i].Confidence > out[j].Confidence
 	})
+	// Keep the best-ranked copy of each lesson before applying the context limit.
+	// Different evidence or file scopes can make identical advice independently useful.
+	type lesson struct{ kind, summary, evidence, files string }
+	seen := make(map[lesson]bool)
+	unique := out[:0]
+	for _, e := range out {
+		key := lesson{e.Type, e.Summary, e.Evidence, strings.Join(e.Files, "\x00")}
+		if e.Summary != "" && seen[key] {
+			continue
+		}
+		seen[key] = true
+		unique = append(unique, e)
+	}
+	out = unique
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}

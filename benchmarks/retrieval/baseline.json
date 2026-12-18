@@ -144,7 +144,7 @@
     "min_mrr": 0.9,
     "min_file_f1_at_k": 0.55,
     "min_context_yield": 0.45,
-    "max_no_gold_false_positive_rate": 0.5,
+    "max_no_gold_false_positive_rate": 0,
     "max_avg_retrieved_tokens": 2300
   }
 }

@@ -295,6 +295,11 @@ func applyTargetedRaw(g *gathered, task string, lines []string, fallback string,
 	if fallback != "" {
 		g.note("%s", fallback)
 	}
+	allowed := indexer.LayerFilter(task)
+	lines = slices.DeleteFunc(lines, func(line string) bool {
+		path, _, _ := strings.Cut(line, ":")
+		return !allowed(path)
+	})
 	addTargeted(g, codeFirst(uncovered(withoutEchoes(lines, task), g.items, snippet), indexes, limit))
 }
 

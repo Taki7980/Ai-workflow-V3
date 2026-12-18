@@ -5,6 +5,7 @@ import (
 	"math"
 	"path"
 	"slices"
+	"strings"
 
 	"github.com/Taki7980/ai-workflow-v3/internal/retrieval"
 	"github.com/Taki7980/ai-workflow-v3/internal/workspace"
@@ -103,6 +104,32 @@ func siftDownMinHit(h []scoredSearchHit, i, n int) {
 	}
 }
 
+// An explicit layer conflicts only with an unambiguous opposite path.
+// Unlabelled repositories and cross-layer queries retain normal ranking.
+func layer(terms []string) string {
+	front, back := slices.Contains(terms, "frontend"), slices.Contains(terms, "backend")
+	if front == back {
+		return ""
+	}
+	if front {
+		return "frontend"
+	}
+	return "backend"
+}
+
+// LayerFilter constrains explicit frontend/backend requests without treating
+// a compound identifier (e.g. BackendClient) as a repository directive.
+func LayerFilter(query string) func(string) bool {
+	requested := layer(strings.Fields(strings.ToLower(query)))
+	return func(location string) bool {
+		if requested == "" {
+			return true
+		}
+		scope := layer(retrieval.Tokenize(location))
+		return scope == "" || scope == requested
+	}
+}
+
 func Search(query string, indexes map[string]Index, limit int) []Hit {
 	si := searchIndexes(indexes)
 	rawSyms := si.symbols.RankRawDocs(query)
@@ -133,8 +160,12 @@ func Search(query string, indexes map[string]Index, limit int) []Hit {
 			histScale[repo] = historyWeight / math.Log1p(m)
 		}
 	}
-	scored := make([]scoredSearchHit, len(rawSyms))
-	for i, r := range rawSyms {
+	allowed := LayerFilter(query)
+	scored := make([]scoredSearchHit, 0, len(rawSyms))
+	for _, r := range rawSyms {
+		if !allowed(r.Value.Repository + "/" + r.Value.Path) {
+			continue
+		}
 		total := r.Score
 		if fileScore != nil {
 			total += fileScore[si.symFileID[r.Doc]]
@@ -146,7 +177,7 @@ func Search(query string, indexes map[string]Index, limit int) []Hit {
 				}
 			}
 		}
-		scored[i] = scoredSearchHit{doc: r.Doc, symScore: r.Score, totalScore: total, hit: r.Value}
+		scored = append(scored, scoredSearchHit{doc: r.Doc, symScore: r.Score, totalScore: total, hit: r.Value})
 	}
 	if limit <= 0 {
 		limit = 6

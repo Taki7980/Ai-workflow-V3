@@ -17,8 +17,8 @@ func TestBaselineFixture(t *testing.T) {
 	if report.Metrics.RecallAtK != 1 {
 		t.Fatalf("expected complete Recall@K baseline, got %.6f", report.Metrics.RecallAtK)
 	}
-	if report.Metrics.NoGoldFalsePositiveRate != 0.5 {
-		t.Fatalf("expected the frozen lexical abstention weakness (0.5), got %.6f", report.Metrics.NoGoldFalsePositiveRate)
+	if report.Metrics.NoGoldFalsePositiveRate != 0 {
+		t.Fatalf("expected no wrong-scope hits, got %.6f", report.Metrics.NoGoldFalsePositiveRate)
 	}
 }
 

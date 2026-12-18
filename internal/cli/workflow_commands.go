@@ -226,6 +226,7 @@ func memoryCmd(root string, args []string, out, errOut io.Writer) int {
 		printJSON(out, rec)
 	case "search":
 		fs := newFlags("memory search", errOut)
+		fresh := fs.Bool("fresh-only", false, "exclude stale records before ranking")
 		limit := fs.Int("limit", 0, "maximum results (default memory.max_results)")
 		pos, err := parseInterspersed(fs, args)
 		if err != nil || len(pos) != 1 {
@@ -239,7 +240,7 @@ func memoryCmd(root string, args []string, out, errOut io.Writer) int {
 		if *limit <= 0 {
 			*limit = cfg.Memory.MaxResults
 		}
-		hits, err := memory.Search(root, pos[0], *limit, cfg.Memory.MinimumConfidence, false)
+		hits, err := memory.Search(root, pos[0], *limit, cfg.Memory.MinimumConfidence, *fresh)
 		if err != nil {
 			return fail(err)
 		}

@@ -91,3 +91,21 @@ func BenchmarkSearch100k(b *testing.B) {
 		}
 	})
 }
+
+func TestSearchLayerScope(t *testing.T) {
+	idx := Index{Symbols: []Symbol{{Name: "CreateAccount", Path: "accounts.go", Kind: "function", Line: 1}}}
+	for _, tc := range []struct {
+		query, repo string
+		want        int
+	}{
+		{"frontend account", "services/backend", 0},
+		{"backend account", "frontend", 0},
+		{"frontend backend account", "backend", 1},
+		{"frontend account", "shared", 1},
+		{"account", "frontend", 1},
+	} {
+		if got := Search(tc.query, map[string]Index{tc.repo: idx}, 1); len(got) != tc.want {
+			t.Errorf("%+v: %v", tc, got)
+		}
+	}
+}

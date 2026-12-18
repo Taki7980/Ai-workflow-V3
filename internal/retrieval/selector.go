@@ -123,11 +123,25 @@ func SelectMMR[T any](candidates []Candidate[T], options SelectorOptions) (Selec
 
 	pool := make([]selectorCandidate[T], 0, options.MaxCandidates)
 	pool = append(pool, required...)
-	remainingSlots := options.MaxCandidates - len(pool)
-	if remainingSlots > len(optional) {
-		remainingSlots = len(optional)
+	// Reserve mandatory evidence before shortlisting optional items. A result
+	// that cannot fit should never displace a usable candidate or be tokenized.
+	remaining := options.MaxTokens
+	if options.MandatoryRequired {
+		for _, c := range required {
+			if c.EstimatedTokens > remaining {
+				return Selection[T]{}, ErrRequiredEvidenceOverBudget
+			}
+			remaining -= c.EstimatedTokens
+		}
 	}
-	pool = append(pool, optional[:remainingSlots]...)
+	for _, c := range optional {
+		if len(pool) == options.MaxCandidates {
+			break
+		}
+		if c.EstimatedTokens <= remaining {
+			pool = append(pool, c)
+		}
+	}
 
 	var tokBuf []string
 	for i := range pool {
@@ -143,13 +157,6 @@ func SelectMMR[T any](candidates []Candidate[T], options SelectorOptions) (Selec
 	isSelected := make([]bool, len(pool))
 
 	if options.MandatoryRequired {
-		requiredTokens := 0
-		for _, candidate := range required {
-			requiredTokens += candidate.EstimatedTokens
-		}
-		if requiredTokens > options.MaxTokens {
-			return Selection[T]{}, ErrRequiredEvidenceOverBudget
-		}
 		for i := range required {
 			result.Items = append(result.Items, required[i].Candidate)
 			result.UsedTokens += required[i].EstimatedTokens

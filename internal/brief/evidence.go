@@ -3,6 +3,8 @@
 package brief
 
 import (
+	"encoding/json"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -44,6 +46,61 @@ func squash(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// A high lexical score on the task cannot establish an explicit symbol.
+// Ignore provider echoes and memory. Check the exact identifier in local evidence.
+func anchoredSufficiency(task, symbol string, items []model.ContextItem, structural bool, patterns []string, threshold float64) Sufficiency {
+	s := currentSufficiency(task, items, structural, patterns, threshold)
+	symbol = strings.TrimSpace(symbol)
+	if symbol == "" || !s.Sufficient {
+		return s
+	}
+	match, err := regexp.Compile("(^|[^[:alnum:]_])" + regexp.QuoteMeta(symbol) + "([^[:alnum:]_]|$)")
+	if err == nil {
+		for _, it := range items {
+			if it.Stale {
+				continue
+			}
+			text := it.Text
+			switch it.Source {
+			case "lightweight_index":
+				if header, body, ok := strings.Cut(text, "\n"); ok {
+					var h indexHeader
+					if json.Unmarshal([]byte(header), &h) == nil {
+						if h.Symbol == symbol {
+							return s
+						}
+						text = body
+					}
+				}
+			case "targeted_source":
+				if fields := strings.SplitN(text, ":", 3); len(fields) == 3 {
+					text = fields[2]
+				}
+			default:
+				continue
+			}
+			if match.MatchString(text) {
+				return s
+			}
+		}
+	}
+	s.Sufficient = false
+	s.Score = 0
+	return s
+}
+
+// Current evidence alone can justify skipping retrieval or proceeding to edits.
+// Preserve the original context for display and the V2 scoring contract.
+func currentSufficiency(query string, items []model.ContextItem, structuralRequired bool, patterns []string, threshold float64) Sufficiency {
+	current := make([]model.ContextItem, 0, len(items))
+	for _, it := range items {
+		if !it.Stale && it.Source != "durable_memory" {
+			current = append(current, it)
+		}
+	}
+	return EvaluateSufficiency(query, current, structuralRequired, patterns, threshold)
 }
 
 // EvaluateSufficiency ports V2 evaluate_sufficiency.

@@ -62,3 +62,26 @@ func splitLines(s string) []string {
 	}
 	return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
 }
+
+// Keep a diagnostic window when the usual head/tail summary loses the failure.
+func failureOutput(text string) string {
+	summary := Compress(text, 60, 10000)
+	if !strings.Contains(summary, "LINES OMITTED") && !strings.Contains(summary, "CHARACTER CAP REACHED") {
+		return summary
+	}
+	lines := splitLines(text)
+	for i, line := range lines {
+		lower := strings.ToLower(line)
+		if !(strings.Contains(lower, "error:") || strings.Contains(lower, "panic:") ||
+			strings.Contains(lower, "assertionerror") || strings.HasPrefix(strings.TrimSpace(lower), "--- fail:") ||
+			strings.HasPrefix(strings.TrimSpace(lower), "failed ")) {
+			continue
+		}
+		if strings.Contains(summary, line) {
+			continue
+		}
+		window := strings.Join(lines[i:min(len(lines), i+4)], "\n")
+		return Compress(text, 53, 7900) + fmt.Sprintf("[diagnostic near line %d]\n", i+1) + Compress(window, 5, 2000)
+	}
+	return summary
+}

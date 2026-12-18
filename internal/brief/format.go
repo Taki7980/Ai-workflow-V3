@@ -108,7 +108,11 @@ func Format(p Packet, format string) (string, error) {
 	texts := []string{}
 	for _, it := range p.Context {
 		if it.Text != "" {
-			texts = append(texts, it.Text)
+			text := it.Text
+			if it.Source == "durable_memory" {
+				text = "[Historical memory, verify against current source] " + text
+			}
+			texts = append(texts, text)
 		}
 	}
 	ctx := strings.Join(texts, "\n")

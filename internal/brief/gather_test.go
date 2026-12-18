@@ -83,3 +83,11 @@ func TestWithoutEchoesDropsTaskRestatements(t *testing.T) {
 		t.Fatalf("short task dropped lines: %q", got)
 	}
 }
+
+func TestTargetedScope(t *testing.T) {
+	g := &gathered{}
+	applyTargetedRaw(g, "backend account", []string{"frontend/view.go:1:account", "backend/db.go:1:account"}, "", true, nil, 5, 3)
+	if len(g.items) != 1 || g.items[0].Text != "backend/db.go:1:account" {
+		t.Fatalf("unexpected scoped results: %v", g.items)
+	}
+}
