@@ -1,8 +1,6 @@
 # AI Workflow V3
 
-**Help your AI coding assistant find the exact right code — in milliseconds — without overloading it with huge files.**
-
-AI Workflow V3 acts like a fast, organized **librarian and safety inspector** between your code folders and AI coding tools (Claude Code, Cursor, Codex, Windsurf, and others). Instead of making the AI guess which files to open or read entire folders, it builds a small, up-to-date "cheat sheet" with only the code that matters, checks tests safely afterward, and remembers fixes that worked.
+AI Workflow V3 builds a local code index, selects evidence for coding agents, runs verification commands and records useful fixes. On the [bundled selector benchmark](#retrieval-and-quality-benchmarks), it cut estimated retrieval context by **51.7%** while keeping Recall@5 at 100%.
 
 - **One tiny app, nothing extra to install** — a single program for Windows, macOS, Linux, and WSL (no Python, Node, or AI server needed).
 - **Near-instant speed** — checks an unchanged project in ~1.6 ms and searches 100,000 code items in under a thousandth of a millisecond when kept open in memory.
@@ -157,9 +155,63 @@ Keep tool approval turned on for `verify`, since it runs the test/check commands
 
 ---
 
-## Performance (Before vs. After Optimization)
+## Retrieval and quality benchmarks
 
-All benchmarks below were measured on an everyday Windows laptop (`amd64`, 11th Gen Intel Core i3-1125G4 @ 2.00GHz) using `go test -run=^$ -bench=. -benchmem`:
+Measured against revision `f05ce66`. All 23 Go packages with tests passed. Both [retrieval fixtures](benchmarks/README.md) passed with seven positive queries and two negative controls each.
+
+| Metric | Lexical fixture | Selector fixture before selection | Same fixture after selection |
+|---|---:|---:|---:|
+| Average estimated retrieval tokens | 1,900 | 1,593 | 770 |
+| Recall@1 | 100% | 92.9% | 92.9% |
+| Recall@5 | 100% | 100% | 100% |
+| Mean reciprocal rank | 1.00 | 1.00 | 1.00 |
+| File precision@5 | 49.3% | 31.4% | 57.1% |
+| Relevant share of retrieved tokens | 50.2% | 28.4% | 52.7% |
+| False positives on negative controls | 0/2 | 0/2 | 0/2 |
+
+The last two columns compare the same candidate set. These estimates cover retrieved files only. Provider instructions, tools, conversation history and generated answers add to total usage.
+
+```sh
+go test ./...
+go run ./cmd/retrieval-bench --fixture benchmarks/retrieval/baseline.json --enforce
+go run ./cmd/retrieval-bench --fixture benchmarks/retrieval/selector.json --enforce
+```
+
+### What changed
+
+- Explicit symbol requests need an exact name in fresh local evidence. A mention alone cannot establish where a symbol is defined. Historical memory cannot establish sufficiency by itself.
+- Searches respect explicit frontend and backend scope. Selection reserves room for required evidence before ranking optional matches.
+- Memory search removes duplicates before applying limits. MCP filters stale entries and compacts JSON. One sample shrank from 3,576 to 2,706 bytes with the same fields.
+- Handoffs carry the goal, changed files, evidence status and brief location. Long test failures retain a diagnostic excerpt even when the error is in the middle.
+
+In a local check of 17 real names and 17 invented variants, the evidence gate accepted all real names in both runs. Incorrect approvals fell from 17 to zero. This measures retrieval decisions. The live tests below found no measurable reduction in invented answers.
+
+### Live public-code experiments
+
+These small, single-run comparisons used local CLI settings. The provider profiles and benchmark harnesses are separate from this repository. Counts include cache reads once. Each arrow compares the original and experimental conditions within one row.
+
+| Experiment | Provider | Tokens before → after | Correct before → after |
+|---|---|---:|---:|
+| Go API questions, updated retrieval, total tokens | Codex | 41,700 → 41,720 | 24/24 → 24/24 |
+| Same comparison | Gemini via Antigravity | 60,110 → 60,337 | 23/24 → 23/24 |
+| Go API questions, two requests combined into one, input tokens | Codex | 41,662 → 21,225 | 24/24 → 24/24 |
+| Same comparison | Gemini | 58,607 → 29,719 | 23/24 → 24/24 |
+| Python runtime predictions, focused source and fewer tools, input tokens | Codex | 48,386 → 37,642 | 12/12 → 12/12 |
+| Python runtime predictions, focused source only, input tokens | Gemini | 98,363 → 88,594 | 12/12 → 12/12 |
+| CPython repairs, fewer tools, input tokens | Codex | 38,979 → 34,335 | 31/31 → 31/31 |
+| CPython repairs, comments and docstrings removed, input tokens | Gemini | 87,769 → 87,551 | 31/31 → 20 verified, 11 unrun |
+
+Both providers invented zero APIs in both retrieval runs. Gemini missed one real API each time. Codex also answered 18/18 URL, path and regex questions correctly in both configurations.
+
+The repair experiment injected one regression each into CPython 3.14.10's `unwrap`, `indent` and `filterfalse`. The broken functions passed 12/31 checks. Only patches matching the reference syntax tree were executed. Gemini's shortened `indent` prompt produced a different patch, so its behavior remains unknown and the change was rejected. Codex saved 11.9% with apps, subagents and shell tools disabled for self-contained prompts. Repository work may need those tools.
+
+Claude had no available authenticated quota and OpenCode timed out. Neither has a score. These experiments do not establish production accuracy or savings on multi-file work.
+
+---
+
+## Historical speed and memory benchmarks
+
+The earlier performance tests below were measured on an everyday Windows laptop (`amd64`, 11th Gen Intel Core i3-1125G4 @ 2.00GHz) using `go test -run=^$ -bench=. -benchmem`:
 
 ### Speed & Memory Comparison
 
