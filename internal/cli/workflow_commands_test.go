@@ -127,3 +127,40 @@ func TestCLIMemoryRoundTrip(t *testing.T) {
 		t.Fatalf("prune code=%d out=%s", code, out)
 	}
 }
+
+func TestAgentJSONPreservesEvidence(t *testing.T) {
+	value := map[string]any{"snippet": "x < y && x > 0\n  indented  text Ω", "id": int64(9007199254740993), "items": []any{nil, false}}
+	var out, stderr, want bytes.Buffer
+	printJSON(&want, value)
+	for _, pretty := range []bool{true, false} {
+		out.Reset()
+		if agentJSON(&out, &stderr, value, pretty) != 0 {
+			t.Fatal(stderr.String())
+		}
+		if pretty && out.String() != want.String() {
+			t.Fatal("pretty output changed")
+		}
+		if !pretty {
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, want.Bytes()); err != nil {
+				t.Fatal(err)
+			}
+			if out.String() != compact.String()+"\n" {
+				t.Fatal("compact JSON changed evidence")
+			}
+		}
+	}
+	root := setupWorkspace(t)
+	for _, cmd := range []string{"brief", "context"} {
+		for _, pretty := range []bool{false, true} {
+			args := []string{cmd, "fix RetryPayment"}
+			if pretty {
+				args = append(args, "--pretty")
+			}
+			code, text, msg := run(t, root, nil, args...)
+			if code != 0 || !json.Valid([]byte(text)) || strings.Contains(strings.TrimSpace(text), "\n") != pretty {
+				t.Fatalf("%s pretty=%v: %s", cmd, pretty, msg)
+			}
+		}
+	}
+}

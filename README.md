@@ -119,6 +119,8 @@ Keep tool approval turned on for `verify`, since it runs the test/check commands
 
 ## Common Commands
 
+`brief` and `context` emit single-line JSON by default. Add `--pretty` for indented JSON with the same fields. MCP already compacts JSON responses.
+
 | Category | Command | What it does (in plain English) |
 | --- | --- | --- |
 | **Daily flow** | `ai-workflow setup` | Find your code folders, create `ai-workspace/`, and map your code |
@@ -176,6 +178,17 @@ go test ./...
 go run ./cmd/retrieval-bench --fixture benchmarks/retrieval/baseline.json --enforce
 go run ./cmd/retrieval-bench --fixture benchmarks/retrieval/selector.json --enforce
 ```
+
+### CLI JSON token savings
+
+`brief` and `context` now emit compact JSON by default. Use `--pretty` to restore indentation. The table sums output tokens across eight requests per command against public Go standard library code, counted locally with `o200k_base`.
+
+| Command | Indented | Compact | Reduction |
+|---|---:|---:|---:|
+| `context` | 19,387 | 15,046 | 22.4% |
+| `brief` | 21,424 | 16,702 | 22.0% |
+
+The requests targeted `Cut`, `Contains`, `Trim` and `Split` in `strings`, plus `Equal`, `Grow`, `Index` and `Delete` in `slices`. Parsed context responses matched exactly. Separate brief runs differed only in run IDs, trace and journal metadata. MCP already compacted JSON. These figures cover CLI output only and do not measure provider billing or answer accuracy.
 
 ### What changed
 

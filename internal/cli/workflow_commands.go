@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -47,6 +48,7 @@ func newFlags(name string, errOut io.Writer) *flag.FlagSet {
 // briefCmd implements `brief TASK [--format json|markdown|prompt] ...`.
 func briefCmd(root string, args []string, out, errOut io.Writer) int {
 	fs := newFlags("brief", errOut)
+	pretty := fs.Bool("pretty", false, "indent JSON output")
 	format := fs.String("format", "json", "output format: json, markdown, or prompt")
 	symbol := fs.String("symbol", "", "exact symbol anchor")
 	endpoint := fs.String("endpoint", "", "endpoint anchor")
@@ -73,6 +75,9 @@ func briefCmd(root string, args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, err)
 		return 1
 	}
+	if *format == "json" {
+		return agentJSON(out, errOut, p, *pretty)
+	}
 	text, err := brief.Format(p, *format)
 	if err != nil {
 		fmt.Fprintln(errOut, err)
@@ -86,6 +91,7 @@ func briefCmd(root string, args []string, out, errOut io.Writer) int {
 // without persistence, emitted as lane/risk/retrieval/items.
 func contextCmd(root string, args []string, out, errOut io.Writer) int {
 	fs := newFlags("context", errOut)
+	pretty := fs.Bool("pretty", false, "indent JSON output")
 	trace := fs.Bool("trace", false, "write a trace and run journal")
 	symbol := fs.String("symbol", "", "exact symbol anchor")
 	endpoint := fs.String("endpoint", "", "endpoint anchor")
@@ -104,11 +110,23 @@ func contextCmd(root string, args []string, out, errOut io.Writer) int {
 		fmt.Fprintln(errOut, err)
 		return 1
 	}
-	printJSON(out, map[string]any{
+	return agentJSON(out, errOut, map[string]any{
 		"lane": p.Lane, "risk": p.Risk, "confidence": p.Confidence,
 		"budget": p.Budget.EstimatedContextTokens, "retrieval": p.Retrieval,
 		"items": p.Context, "estimated_tokens": p.EstimatedContextTokensUsed,
-	})
+	}, *pretty)
+}
+
+func agentJSON(out, errOut io.Writer, value any, pretty bool) int {
+	enc := json.NewEncoder(out)
+	enc.SetEscapeHTML(false)
+	if pretty {
+		enc.SetIndent("", "  ")
+	}
+	if err := enc.Encode(value); err != nil {
+		fmt.Fprintln(errOut, err)
+		return 1
+	}
 	return 0
 }
 

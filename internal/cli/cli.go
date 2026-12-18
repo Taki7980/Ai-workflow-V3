@@ -137,9 +137,9 @@ Commands:
   setup                      connect the project: config, repos, excludes, indexes, CRG (safe to rerun)
   bootstrap --project-name N strict scaffold; refuses existing control-plane files
   init --project-name N      stamp the project name into agent rules and rebuild indexes
-  brief TASK                 emit the agent brief (--format json|markdown|prompt)
+  brief TASK                 emit the agent brief (--format json|markdown|prompt, --pretty)
   route TASK                 classify lane, risk and retrieval intent
-  context TASK               gather bounded evidence without writing state (--symbol, --endpoint, --changed-file)
+  context TASK               gather bounded evidence without writing state (--symbol, --endpoint, --changed-file, --pretty)
   search QUERY               search indexed symbols
   handoff [validate]         validate ai-workspace/handoff/HANDOFF.md
   verify --check CMD         run checks without a shell (+ handoff validation)
